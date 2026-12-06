@@ -6,7 +6,6 @@ import org.example.takeout.Order.Enums.OrderStatusEnum;
 import org.example.takeout.Payment.Config.StripePaymentProperties;
 import org.example.takeout.Payment.Entity.OrderStripePayment;
 import org.example.takeout.Payment.Gateway.StripeGatewayException;
-import org.example.takeout.Payment.Gateway.StripeWebhookEvent;
 import org.example.takeout.Payment.Gateway.StripePaymentGateway;
 import org.example.takeout.Payment.Gateway.StripePaymentSnapshot;
 import org.example.takeout.Payment.VO.StripePaymentView;

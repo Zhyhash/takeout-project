@@ -202,13 +202,14 @@ WAIT_PAY
 
 - JDK 17；
 - MySQL 8；
+- RabbitMQ 4（必需，MQ 连接参数不由配置文件提供默认值）；
 - Maven 3.9+ 或仓库内 Maven Wrapper；
 - Redis 7（可选，具体见第 8 节的接入范围与故障边界）；
 - Docker Desktop 或 Docker Engine + Compose 插件（仅 Docker 启动方式需要）。
 
 ### 5.2 必需配置
 
-`src/main/resources/application.yaml` 没有数据库账号或 JWT 密钥的默认值，启动前必须提供：
+`src/main/resources/application.yaml` 没有数据库、JWT 或 RabbitMQ 的默认值，启动前必须提供全部变量；缺失任一占位符时 Spring 无法解析配置，应用启动失败。
 
 | 环境变量 | 示例 | 说明 |
 |---|---|---|
@@ -216,13 +217,18 @@ WAIT_PAY
 | `DB_USERNAME` | `root` | 数据库用户名 |
 | `DB_PASSWORD` | `your-password` | 数据库密码 |
 | `JWT_SECRET` | 随机字符串 | HS256 密钥，UTF-8 长度不得少于 32 字节 |
+| `RABBITMQ_HOST` | `127.0.0.1` | broker 地址；建议写 IPv4 地址而不是 `localhost`，否则可能被解析到 IPv6 而连接失败 |
+| `RABBITMQ_PORT` | `5672` | AMQP 端口 |
+| `RABBITMQ_USERNAME` | `takeout_app` | broker 用户名，需具备该 vhost 的配置、读、写权限 |
+| `RABBITMQ_PASSWORD` | `your-rabbitmq-password` | broker 密码 |
 
-未提供 `JWT_SECRET` 或密钥过短时，应用会拒绝启动。不要在共享或生产环境复用 README、测试配置或 `compose.yaml` 中的示例凭据。
+未提供 `JWT_SECRET` 或密钥过短时，应用会拒绝启动。不要去共享或生产环境复用 README、测试配置或 `compose.yaml` 中的示例凭据。MQ 参数位于 `spring.rabbitmq` 下，`OrderRabbitMQConfig` 声明的 `order.exchange`、`order.created.queue` 和绑定关系由 `RabbitAdmin` 在启动时自动创建。
 
 ### 5.3 可选配置
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
+| `RABBITMQ_VIRTUAL_HOST` | `/` | broker 虚拟主机 |
 | `SPRING_DATA_REDIS_HOST` | `localhost` | Redis 地址 |
 | `SPRING_DATA_REDIS_PORT` | `6379` | Redis 端口 |
 | `SPRING_DATA_REDIS_DATABASE` | `0` | Redis 数据库 |
@@ -242,6 +248,10 @@ $env:DB_URL = 'jdbc:mysql://127.0.0.1:3306/takeout?serverTimezone=Asia%2FShangha
 $env:DB_USERNAME = 'root'
 $env:DB_PASSWORD = 'your-password'
 $env:JWT_SECRET = 'replace-with-at-least-32-byte-secret'
+$env:RABBITMQ_HOST = '127.0.0.1'
+$env:RABBITMQ_PORT = '5672'
+$env:RABBITMQ_USERNAME = 'takeout_app'
+$env:RABBITMQ_PASSWORD = 'your-rabbitmq-password'
 
 .\mvnw.cmd spring-boot:run
 ```
@@ -259,11 +269,17 @@ export DB_URL='jdbc:mysql://127.0.0.1:3306/takeout?serverTimezone=Asia%2FShangha
 export DB_USERNAME='root'
 export DB_PASSWORD='your-password'
 export JWT_SECRET='replace-with-at-least-32-byte-secret'
+export RABBITMQ_HOST='127.0.0.1'
+export RABBITMQ_PORT='5672'
+export RABBITMQ_USERNAME='takeout_app'
+export RABBITMQ_PASSWORD='your-rabbitmq-password'
 
 ./mvnw spring-boot:run
 ```
 
 ### 6.3 运行打包后的 JAR
+
+打包后仍需保留第 5.2 节的全部环境变量，否则应用无法解析数据库和 MQ 配置：
 
 ```powershell
 mvn -DskipTests clean package
@@ -274,14 +290,16 @@ java -jar target/tokeout-0.0.1-SNAPSHOT.jar
 
 先启动 Docker Desktop（或确认 Docker Engine 正在运行），并用 `docker version`、`docker compose version` 确认客户端和引擎可用。安装后如果当前终端仍提示找不到 `docker`，请重新打开终端或把 Docker CLI 安装目录加入 `PATH`。
 
-Dockerfile 会复制已经打包好的 JAR，因此先在项目根目录生成 JAR，再让 Compose 构建镜像并在后台启动应用、MySQL 和 Redis：
+Dockerfile 会复制已经打包好的 JAR，因此先在项目根目录生成 JAR，再让 Compose 构建镜像并在后台启动应用、MySQL、Redis 和 RabbitMQ：
 
 ```powershell
 mvn -DskipTests clean package
 docker compose up -d --build
 ```
 
-Compose 的健康检查会等待 MySQL 和 Redis 就绪后再启动应用。首次创建数据库卷时，会按文件名顺序自动执行 `01-schema.sql` 和 `02-demo-data.sql`，即先建表、再导入演示数据。应用 JVM、MySQL 和 Redis 容器统一使用 `Asia/Shanghai`，MySQL 会话默认时区为 `+08:00`。
+Compose 的健康检查会等待 MySQL、Redis 和 RabbitMQ 就绪后再启动应用。首次创建数据库卷时，会按文件名顺序自动执行 `01-schema.sql` 和 `02-demo-data.sql`，即先建表、再导入演示数据。应用 JVM、MySQL、Redis 和 RabbitMQ 容器统一使用 `Asia/Shanghai`，MySQL 会话默认时区为 `+08:00`。
+
+`compose.yaml` 中 RabbitMQ 的 broker 账号与应用的 `RABBITMQ_USERNAME`/`RABBITMQ_PASSWORD` 使用同一组变量，默认值仅用于本地演示；共享环境请在项目根目录的 `.env` 或启动前通过环境变量覆盖。应用容器内 `RABBITMQ_HOST` 固定为服务名 `rabbitmq`，宿主机本地开发时才需要改成 `127.0.0.1`。
 
 上述是部署文件的预期流程。本次文档核查未实际运行 Docker Compose，不能据此声称已经验证干净环境一键启动。
 
@@ -292,6 +310,8 @@ Compose 的健康检查会等待 MySQL 和 Redis 就绪后再启动应用。首�
 | 应用 | `8080` | `8080` |
 | MySQL | `3307` | `3306` |
 | Redis | `6379` | `6379` |
+| RabbitMQ AMQP | `5672` | `5672` |
+| RabbitMQ 管理台 | `15672` | `15672` |
 
 MySQL 默认使用 `3307`，以减少与本机已有 MySQL 的端口冲突。可以在启动前通过环境变量覆盖端口，例如 PowerShell：
 

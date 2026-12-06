@@ -16,6 +16,17 @@ spring:
       timeout: 2s
   jackson:
     time-zone: Asia/Shanghai
+  # RabbitMQ 连接参数全部由环境变量注入，不在仓库内保存任何默认凭据。
+  rabbitmq:
+    host: ${RABBITMQ_HOST}
+    port: ${RABBITMQ_PORT}
+    username: ${RABBITMQ_USERNAME}
+    password: ${RABBITMQ_PASSWORD}
+    virtual-host: ${RABBITMQ_VIRTUAL_HOST:/}
+    listener:
+      simple:
+        acknowledge-mode: auto
+        prefetch: 1
   flyway:
     enabled: true
     # Flyway 使用与应用相同的连接参数，DB_URL/DB_USERNAME/DB_PASSWORD 是唯一配置来源。

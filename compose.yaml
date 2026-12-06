@@ -46,13 +46,41 @@ services:
       DB_PASSWORD: "${DB_PASSWORD:-root}"
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
+      # RabbitMQ 与应用配置一一对应；本地演示给了默认值，共享环境请用 .env 覆盖。
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USERNAME: "${RABBITMQ_USERNAME:-takeout_app}"
+      RABBITMQ_PASSWORD: "${RABBITMQ_PASSWORD:-takeout_local_password}"
       TZ: Asia/Shanghai
     depends_on:
       mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+  rabbitmq:
+    image: rabbitmq:4-management
+    container_name: takeout-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "${RABBITMQ_PORT_FORWARD:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_USERNAME:-takeout_app}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:-takeout_local_password}"
+      TZ: Asia/Shanghai
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
 
 volumes:
   mysql-data:
   product-images:
+  rabbitmq_data:

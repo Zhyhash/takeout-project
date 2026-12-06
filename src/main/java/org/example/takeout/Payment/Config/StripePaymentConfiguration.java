@@ -1,12 +1,7 @@
 package org.example.takeout.Payment.Config;
 
 import com.stripe.StripeClient;
-import org.example.takeout.Payment.Gateway.StripePaymentGateway;
-import org.example.takeout.Payment.Gateway.StripePaymentGatewayImpl;
-import org.example.takeout.Payment.Gateway.StripeRefundGateway;
-import org.example.takeout.Payment.Gateway.StripeRefundGatewayImpl;
-import org.example.takeout.Payment.Gateway.StripeWebhookGateway;
-import org.example.takeout.Payment.Gateway.StripeWebhookGatewayImpl;
+import org.example.takeout.Payment.Gateway.*;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;

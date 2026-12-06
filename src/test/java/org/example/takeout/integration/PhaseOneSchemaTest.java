@@ -19,7 +19,7 @@ class PhaseOneSchemaTest {
         Flyway flyway = Flyway.configure().dataSource(url, "root", "root").load();
         assertThat(flyway.info().applied()).isEmpty();
         assertThat(flyway.migrate().success).isTrue();
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("20261119");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("20261205.1");
         flyway.validate();
 
         try (var connection = DriverManager.getConnection(url, "root", "root");

@@ -256,6 +256,22 @@ CREATE TABLE IF NOT EXISTS `cache_invalidation_task` (
   COLLATE = utf8mb4_0900_ai_ci
   COMMENT = '缓存失效任务表';
 
+CREATE TABLE IF NOT EXISTS `mq_queue` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `queue_name` VARCHAR(128) NOT NULL,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_queue_name` (`queue_name`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS `mq_inbox` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `message_id` VARCHAR(64) NOT NULL,
+    `queue_id` BIGINT NOT NULL,
+    `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_queue_message` (`queue_id`, `message_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
+
 -- Test-only Stripe references. Order status remains in orders; no payment secrets are persisted.
 -- Start at V20261030.1 so Flyway can apply the recovery schema changes in order.
 CREATE TABLE IF NOT EXISTS `order_stripe_payments` (

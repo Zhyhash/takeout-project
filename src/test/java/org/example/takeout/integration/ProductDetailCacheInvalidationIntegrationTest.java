@@ -1,7 +1,5 @@
 package org.example.takeout.integration;
 
-import org.example.takeout.Product.Config.ProductImageCleanupService;
-
 import lombok.RequiredArgsConstructor;
 import org.example.takeout.CacheInvalidationTask.Config.CacheInvalidationTaskScheduler;
 import org.example.takeout.CacheInvalidationTask.Enum.CacheInvalidationTaskStatus;
@@ -12,6 +10,7 @@ import org.example.takeout.Category.StatusEnum.CategoryStatusEnum;
 import org.example.takeout.Common.Utils.Context.MerchantContextHolder;
 import org.example.takeout.Merchant.Mapper.MerchantMapper;
 import org.example.takeout.Product.Cache.RedisKeyConstant;
+import org.example.takeout.Product.Config.ProductImageCleanupService;
 import org.example.takeout.Product.DTO.UpdateProductDTO;
 import org.example.takeout.Product.Entity.Product;
 import org.example.takeout.Product.Mapper.ProductMapper;
