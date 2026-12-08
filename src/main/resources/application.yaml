@@ -10,6 +10,9 @@ spring:
     url: ${DB_URL}
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
+    hikari:
+      # Inbox 获取消费权时缩短锁等待，此设置适用于共享连接池。
+      connection-init-sql: "SET SESSION innodb_lock_wait_timeout = 1"
   data:
     redis:
       connect-timeout: 2s
@@ -23,9 +26,17 @@ spring:
     username: ${RABBITMQ_USERNAME}
     password: ${RABBITMQ_PASSWORD}
     virtual-host: ${RABBITMQ_VIRTUAL_HOST:/}
+    # 发布确认：correlated 才会把 broker 的 ack/nack 关联到 CorrelationData 并完成其 future，
+    # Outbox 需要此项接收发布确认，并在成功后写入完成状态。
+    publisher-confirm-type: correlated
+    # 不可路由的消息（没有匹配的 binding）退回给生产者，而不是被 broker 静默丢弃。
+    publisher-returns: true
+    template:
+      # 退回的前提：发送时带上 mandatory 标志。Spring Boot 会自动应用到 RabbitTemplate。
+      mandatory: true
     listener:
       simple:
-        acknowledge-mode: auto
+        acknowledge-mode: manual
         prefetch: 1
   flyway:
     enabled: true

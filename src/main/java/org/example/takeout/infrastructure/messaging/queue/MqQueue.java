@@ -5,5 +5,5 @@ import lombok.Data;
 @Data
 public class MqQueue {
     Long id;
-    Long queueName;
+    String queueName;
 }

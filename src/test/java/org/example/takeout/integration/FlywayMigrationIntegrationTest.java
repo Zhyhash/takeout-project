@@ -3,9 +3,15 @@ package org.example.takeout.integration;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
 import jakarta.validation.ValidatorFactory;
+import org.example.takeout.Config.MybatisPlusConfig;
 import org.example.takeout.Merchant.DTO.MerchantLoginDTO;
+import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
+import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.Rider.DTO.RiderLoginDTO;
 import org.example.takeout.User.DTO.LoginDTO;
+import org.example.takeout.infrastructure.messaging.productor.MessageProducer;
+import org.example.takeout.infrastructure.messaging.outbox.Outbox;
+import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.Test;
@@ -16,9 +22,17 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.support.EncodedResource;
+import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -27,9 +41,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * Opt-in MySQL tests of the SQL migrations, independent of application startup.
@@ -49,6 +73,321 @@ class FlywayMigrationIntegrationTest {
     private static final List<String> BUSINESS_TABLES = List.of(
             "cache_invalidation_task", "cart", "cart_header", "category", "delivery_task",
             "income_record", "merchant", "order_item", "orders", "product", "rider", "user");
+
+    @Test
+    void outboxMigrationAddsPublishStorageAndMapperCanRoundTripJson() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261205.1", true, "1").migrate();
+            assertThat(database.rows("SHOW TABLES LIKE 'mq_outbox'")).isEmpty();
+
+            Flyway createOutboxMigration = database.flyway("20261207", true, "1");
+            assertThat(createOutboxMigration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.column("mq_outbox", "payload", "column_type")).isEqualTo("json");
+            database.execute("""
+                    INSERT INTO mq_outbox (message_id, `exchange`, routing_key, payload)
+                    VALUES ('legacy-order-created-41', 'order.exchange', 'order.created', '{"orderId":41}')
+                    """);
+
+            Flyway flyway = database.flyway("20261207.1", true, "1");
+            assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.column("mq_outbox", "message_type", "column_type")).isEqualTo("varchar(64)");
+            assertThat(database.scalar("SELECT COUNT(*) FROM mq_outbox "
+                    + "WHERE message_id = 'legacy-order-created-41'")).isEqualTo("1");
+            assertThat(database.scalar("SELECT message_type FROM mq_outbox "
+                    + "WHERE message_id = 'legacy-order-created-41'")).isNull();
+
+            var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
+            var mybatis = new MybatisPlusConfig();
+            var sessionFactory = mybatis.sqlSessionFactory(dataSource, mybatis.mybatisPlusInterceptor(),
+                    mybatis.metaObjectHandler());
+            sessionFactory.getConfiguration().addMapper(OutboxMapper.class);
+
+            Outbox outbox = new Outbox();
+            outbox.setMessageId("order-created-42");
+            outbox.setMessageType("order.created");
+            outbox.setExchange("order.exchange");
+            outbox.setRoutingKey("order.created");
+            outbox.setPayload("{\"orderId\":42}");
+            try (var session = sessionFactory.openSession(true)) {
+                OutboxMapper mapper = session.getMapper(OutboxMapper.class);
+                assertThat(mapper.insert(outbox)).isEqualTo(1);
+                assertThat(outbox.getId()).isPositive();
+
+                Outbox stored = mapper.selectById(outbox.getId());
+                assertThat(stored.getMessageId()).isEqualTo(outbox.getMessageId());
+                assertThat(stored.getMessageType()).isEqualTo(outbox.getMessageType());
+                assertThat(stored.getExchange()).isEqualTo(outbox.getExchange());
+                assertThat(stored.getRoutingKey()).isEqualTo(outbox.getRoutingKey());
+                JsonMapper jsonMapper = JsonMapper.builder().build();
+                assertThat(jsonMapper.readTree(stored.getPayload())).isEqualTo(jsonMapper.readTree(outbox.getPayload()));
+                assertThat(stored.getIsFinish()).isFalse();
+                assertThat(stored.getRetryCount()).isZero();
+                assertThat(stored.getCreateTime()).isNotNull();
+                assertThat(stored.getNextRetryTime()).isEqualTo(stored.getCreateTime());
+                assertThat(stored.getUpdateTime()).isEqualTo(stored.getCreateTime());
+            }
+            assertThatThrownBy(() -> database.execute("""
+                    INSERT INTO mq_outbox (message_id, `exchange`, routing_key, payload)
+                    VALUES ('order-created-42', '', '', '{}')
+                    """)).isInstanceOf(SQLIntegrityConstraintViolationException.class);
+            assertThat(flyway.migrate().migrationsExecuted).isZero();
+        }
+    }
+
+    @Test
+    void outboxMapperClaimsDueMessagesWithCappedBackoffAndMarksOnlyRequestedMessageFinished() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261207.1", true, "1").migrate();
+            var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
+            var mybatis = new MybatisPlusConfig();
+            var sessionFactory = mybatis.sqlSessionFactory(dataSource, mybatis.mybatisPlusInterceptor(),
+                    mybatis.metaObjectHandler());
+            sessionFactory.getConfiguration().addMapper(OutboxMapper.class);
+            OutboxMapper mapper = new SqlSessionTemplate(sessionFactory).getMapper(OutboxMapper.class);
+            TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+
+            Outbox initialMessage = newOutbox("outbox-fast-path", "{\"orderId\":42,\"status\":\"created\"}");
+            Outbox inserted = transaction.execute(status -> mapper.insertOrSelect(initialMessage));
+
+            assertThat(inserted).isSameAs(initialMessage);
+            assertThat(inserted.getId()).isPositive();
+            long messageId = inserted.getId();
+
+            Outbox storedBeforeDuplicate = mapper.selectById(messageId);
+            Outbox equivalentMessage = newOutbox("outbox-fast-path", "{\"status\":\"created\",\"orderId\":42}");
+            Outbox existing = transaction.execute(status -> mapper.insertOrSelect(equivalentMessage));
+            assertThat(existing.getId()).isEqualTo(messageId);
+            assertThat(existing.getMessageType()).isEqualTo(storedBeforeDuplicate.getMessageType());
+            assertThat(existing.getExchange()).isEqualTo(storedBeforeDuplicate.getExchange());
+            assertThat(existing.getRoutingKey()).isEqualTo(storedBeforeDuplicate.getRoutingKey());
+            assertThat(existing.getPayload()).isEqualTo(storedBeforeDuplicate.getPayload());
+            JsonMapper jsonMapper = JsonMapper.builder().build();
+            assertThat(jsonMapper.readTree(existing.getPayload()))
+                    .isEqualTo(jsonMapper.readTree(equivalentMessage.getPayload()));
+            assertThat(database.scalar("SELECT COUNT(*) FROM mq_outbox WHERE message_id = 'outbox-fast-path'"))
+                    .isEqualTo("1");
+
+            assertThat(mapper.selectDue(10).stream().map(Outbox::getId)).contains(messageId);
+            assertThat(mapper.claimForPublish(messageId, false)).isEqualTo(1);
+            assertThat(mapper.selectById(messageId).getRetryCount()).isZero();
+            assertThat(database.scalar("SELECT TIMESTAMPDIFF(SECOND, update_time, next_retry_time) "
+                    + "FROM mq_outbox WHERE id = " + messageId)).isEqualTo("30");
+            assertThat(mapper.selectDue(10).stream().map(Outbox::getId)).doesNotContain(messageId);
+
+            assertThat(mapper.updateToFinish(messageId)).isEqualTo(1);
+            assertThat(mapper.updateToFinish(messageId)).isZero();
+            assertThat(mapper.selectDue(10).stream().map(Outbox::getId)).doesNotContain(messageId);
+
+            Outbox retryMessage = transaction.execute(status ->
+                    mapper.insertOrSelect(newOutbox("outbox-retry-backoff", "{\"orderId\":43}")));
+            long retryMessageId = retryMessage.getId();
+            assertThat(mapper.claimForPublish(retryMessageId, false)).isEqualTo(1);
+            database.execute("UPDATE mq_outbox SET next_retry_time = CURRENT_TIMESTAMP - INTERVAL 1 SECOND "
+                    + "WHERE id = " + retryMessageId);
+
+            assertThat(mapper.claimForPublish(retryMessageId, true)).isEqualTo(1);
+            assertThat(mapper.selectById(retryMessageId).getRetryCount()).isEqualTo(1);
+            assertThat(database.scalar("SELECT TIMESTAMPDIFF(SECOND, update_time, next_retry_time) "
+                    + "FROM mq_outbox WHERE id = " + retryMessageId)).isEqualTo("60");
+            assertThat(mapper.selectDue(10).stream().map(Outbox::getId)).doesNotContain(retryMessageId);
+
+            database.execute("UPDATE mq_outbox SET retry_count = 3, "
+                    + "next_retry_time = CURRENT_TIMESTAMP - INTERVAL 1 SECOND WHERE id = " + retryMessageId);
+            assertThat(mapper.claimForPublish(retryMessageId, true)).isEqualTo(1);
+            assertThat(mapper.selectById(retryMessageId).getRetryCount()).isEqualTo(4);
+            assertThat(database.scalar("SELECT TIMESTAMPDIFF(SECOND, update_time, next_retry_time) "
+                    + "FROM mq_outbox WHERE id = " + retryMessageId)).isEqualTo("300");
+
+            Outbox otherMessage = transaction.execute(status ->
+                    mapper.insertOrSelect(newOutbox("outbox-concurrent-claim", "{\"orderId\":44}")));
+            assertAtomicFastClaim(mapper, transaction, otherMessage.getId());
+        }
+    }
+
+    @Test
+    void outboxInsertOrSelectReadsCommittedWinnerAfterRepeatableReadSnapshot() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261207.1", true, "1").migrate();
+            var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
+            var mybatis = new MybatisPlusConfig();
+            var sessionFactory = mybatis.sqlSessionFactory(dataSource, mybatis.mybatisPlusInterceptor(),
+                    mybatis.metaObjectHandler());
+            sessionFactory.getConfiguration().addMapper(OutboxMapper.class);
+            OutboxMapper mapper = new SqlSessionTemplate(sessionFactory).getMapper(OutboxMapper.class);
+            JdbcTemplate jdbcTemplate = new JdbcTemplate(dataSource);
+            DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+            TransactionTemplate repeatableRead = new TransactionTemplate(transactionManager);
+            repeatableRead.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+
+            JsonMapper objectMapper = JsonMapper.builder().build();
+            String messageId = "outbox-repeatable-read-winner";
+            String originalPayload = objectMapper.writeValueAsString(new OrderMessage(messageId, 45L, null));
+            MessageProducer producer = new MessageProducer(null, objectMapper, mapper, transactionManager);
+
+            assertThatThrownBy(() -> repeatableRead.execute(status -> {
+                assertThat(jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM mq_outbox WHERE message_id = ?", Integer.class, messageId))
+                        .isZero();
+
+                try (Connection winnerConnection = dataSource.getConnection();
+                     PreparedStatement insertWinner = winnerConnection.prepareStatement("""
+                             INSERT INTO mq_outbox
+                                 (message_id, message_type, `exchange`, routing_key, payload)
+                             VALUES (?, ?, ?, ?, ?)
+                             """)) {
+                    winnerConnection.setAutoCommit(false);
+                    insertWinner.setString(1, messageId);
+                    insertWinner.setString(2, OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE);
+                    insertWinner.setString(3, OrderRabbitMQConfig.ORDER_EXCHANGE);
+                    insertWinner.setString(4, OrderRabbitMQConfig.ORDER_ROUTING_KEY);
+                    insertWinner.setString(5, originalPayload);
+                    assertThat(insertWinner.executeUpdate()).isEqualTo(1);
+                    winnerConnection.commit();
+                } catch (SQLException failure) {
+                    throw new RuntimeException(failure);
+                }
+
+                producer.publish(OrderRabbitMQConfig.ORDER_EXCHANGE, OrderRabbitMQConfig.ORDER_ROUTING_KEY,
+                        OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE, new OrderMessage(messageId, 46L, null));
+                return null;
+            })).isInstanceOf(IllegalStateException.class);
+
+            assertThat(database.scalar("SELECT COUNT(*) FROM mq_outbox WHERE message_id = '"
+                    + messageId + "'")).isEqualTo("1");
+            assertThat(objectMapper.readTree(database.scalar("SELECT payload FROM mq_outbox WHERE message_id = '"
+                    + messageId + "'"))).isEqualTo(objectMapper.readTree(originalPayload));
+            assertThat(database.scalar("SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.orderId')) "
+                    + "FROM mq_outbox WHERE message_id = '" + messageId + "'")).isEqualTo("45");
+        }
+    }
+
+    @Test
+    void outboxProducerCommitsClaimsBeforeSendAndFinishesAfterConfirm() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261207.1", true, "1").migrate();
+            var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
+            var mybatis = new MybatisPlusConfig();
+            var sessionFactory = mybatis.sqlSessionFactory(dataSource, mybatis.mybatisPlusInterceptor(),
+                    mybatis.metaObjectHandler());
+            sessionFactory.getConfiguration().addMapper(OutboxMapper.class);
+            OutboxMapper mapper = new SqlSessionTemplate(sessionFactory).getMapper(OutboxMapper.class);
+            PlatformTransactionManager transactionManager = new DataSourceTransactionManager(dataSource);
+            TransactionTemplate outerTransaction = new TransactionTemplate(transactionManager);
+            JsonMapper objectMapper = JsonMapper.builder().build();
+            RabbitTemplate rabbitTemplate = mock(RabbitTemplate.class);
+            MessageProducer producer = new MessageProducer(rabbitTemplate, objectMapper, mapper, transactionManager);
+            java.util.concurrent.atomic.AtomicInteger publishCount = new java.util.concurrent.atomic.AtomicInteger();
+
+            doAnswer(invocation -> {
+                OrderMessage sentMessage = invocation.getArgument(2);
+                assertOutboxClaimCommitted(dataSource, sentMessage.getMessageId());
+                CorrelationData correlationData = invocation.getArgument(3);
+                correlationData.getFuture().complete(new CorrelationData.Confirm(true, null));
+                publishCount.incrementAndGet();
+                return null;
+            }).when(rabbitTemplate).convertAndSend(
+                    eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
+                    eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
+                    any(OrderMessage.class),
+                    any(CorrelationData.class)
+            );
+
+            String standaloneMessageId = "outbox-publish-standalone";
+            producer.publish(OrderRabbitMQConfig.ORDER_EXCHANGE, OrderRabbitMQConfig.ORDER_ROUTING_KEY,
+                    OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE, new OrderMessage(standaloneMessageId, 51L, null));
+            assertThat(publishCount.get()).isEqualTo(1);
+            assertThat(database.scalar("SELECT is_finish FROM mq_outbox WHERE message_id = '"
+                    + standaloneMessageId + "'")).isEqualTo("1");
+
+            String joinedMessageId = "outbox-publish-after-commit";
+            outerTransaction.executeWithoutResult(status -> {
+                producer.publish(OrderRabbitMQConfig.ORDER_EXCHANGE, OrderRabbitMQConfig.ORDER_ROUTING_KEY,
+                        OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE,
+                        new OrderMessage(joinedMessageId, 52L, null));
+                assertThat(publishCount.get()).isEqualTo(1);
+                assertThat(readOutboxState(dataSource, joinedMessageId)).isNull();
+                verify(rabbitTemplate, times(1)).convertAndSend(
+                        eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
+                        eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
+                        any(OrderMessage.class),
+                        any(CorrelationData.class)
+                );
+            });
+
+            assertThat(publishCount.get()).isEqualTo(2);
+            assertThat(database.scalar("SELECT is_finish FROM mq_outbox WHERE message_id = '"
+                    + joinedMessageId + "'")).isEqualTo("1");
+            verify(rabbitTemplate, times(2)).convertAndSend(
+                    eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
+                    eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
+                    any(OrderMessage.class),
+                    any(CorrelationData.class)
+            );
+        }
+    }
+
+    private static void assertOutboxClaimCommitted(DriverManagerDataSource dataSource, String messageId)
+            throws SQLException {
+        try (Connection observer = dataSource.getConnection();
+             PreparedStatement query = observer.prepareStatement("""
+                     SELECT is_finish, retry_count,
+                            TIMESTAMPDIFF(SECOND, update_time, next_retry_time) AS lease_seconds
+                     FROM mq_outbox WHERE message_id = ?
+                     """)) {
+            query.setString(1, messageId);
+            try (ResultSet row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("is_finish")).isFalse();
+                assertThat(row.getInt("retry_count")).isZero();
+                assertThat(row.getInt("lease_seconds")).isEqualTo(30);
+            }
+        }
+    }
+
+    private static String readOutboxState(DriverManagerDataSource dataSource, String messageId) {
+        try (Connection observer = dataSource.getConnection();
+             PreparedStatement query = observer.prepareStatement(
+                     "SELECT is_finish FROM mq_outbox WHERE message_id = ?")) {
+            query.setString(1, messageId);
+            try (ResultSet row = query.executeQuery()) {
+                return row.next() ? row.getString("is_finish") : null;
+            }
+        } catch (SQLException failure) {
+            throw new RuntimeException(failure);
+        }
+    }
+
+    private static void assertAtomicFastClaim(OutboxMapper mapper, TransactionTemplate transaction, long messageId)
+            throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        CyclicBarrier start = new CyclicBarrier(2);
+        try {
+            var firstClaim = executor.submit(() -> claimAfterBarrier(mapper, transaction, messageId, start));
+            var secondClaim = executor.submit(() -> claimAfterBarrier(mapper, transaction, messageId, start));
+            assertThat(List.of(firstClaim.get(10, TimeUnit.SECONDS), secondClaim.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(0, 1);
+            assertThat(mapper.selectById(messageId).getRetryCount()).isZero();
+            assertThat(mapper.selectDue(10).stream().map(Outbox::getId)).doesNotContain(messageId);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static int claimAfterBarrier(OutboxMapper mapper, TransactionTemplate transaction, long messageId,
+                                        CyclicBarrier start) throws Exception {
+        start.await(5, TimeUnit.SECONDS);
+        return transaction.execute(status -> mapper.claimForPublish(messageId, false));
+    }
+
+    private static Outbox newOutbox(String messageId, String payload) {
+        Outbox message = new Outbox();
+        message.setMessageId(messageId);
+        message.setMessageType("order.created");
+        message.setExchange("order.exchange");
+        message.setRoutingKey("order.created");
+        message.setPayload(payload);
+        return message;
+    }
 
     @Test
     void stripeRecoveryMigrationProtectsLegacyAttemptsAndKeepsUnknownCreationForReview() throws Exception {

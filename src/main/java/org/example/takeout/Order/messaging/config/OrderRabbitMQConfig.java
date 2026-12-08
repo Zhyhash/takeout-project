@@ -11,6 +11,8 @@ import java.util.Map;
 @Configuration
 public class OrderRabbitMQConfig {
 
+    public static final String ORDER_CREATED_MESSAGE_TYPE = "order.created";
+
     @Bean
     public DefaultJacksonJavaTypeMapper orderMessageTypeMapper() {
         DefaultJacksonJavaTypeMapper typeMapper = new DefaultJacksonJavaTypeMapper();
@@ -19,7 +21,6 @@ public class OrderRabbitMQConfig {
         typeMapper.setIdClassMapping(Map.of("org.example.takeout.Order.Producter.OrderMessage", OrderMessage.class));
         return typeMapper;
     }
-
 
     public static final String ORDER_EXCHANGE = "order.exchange";
     public static final String ORDER_QUEUE = "order.created.queue";

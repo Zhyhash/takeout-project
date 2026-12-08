@@ -59,3 +59,9 @@ npm --prefix merchant-web run dev    # http://localhost:5173/#/
 在 Windows PowerShell 手动设置环境变量时，使用 `$env:X='Y'` 和 `.\mvnw.cmd`。本地 RabbitMQ 的 `RABBITMQ_HOST` 填 `127.0.0.1` 可避免 `localhost` 被解析为 IPv6 时连不上仅监听 IPv4 的 broker。
 
 文档以当前工作区源码、SQL 和配置为准，包含未提交改动。测试用例存在与本次实际运行通过分别记录。
+
+## 数据库锁等待限制
+
+应用的 Hikari 连接池在新建 MySQL 连接时，将该会话的 InnoDB 行锁等待上限设为 **1 秒**。Inbox 获取消费权遇到锁竞争时可以尽快失败并重试，避免 Consumer 工作线程和数据库连接长时间停留在锁等待中。
+
+这是当前最简单的配置方式，代价是共享连接池上的普通业务事务在行锁竞争时也可能更早收到超时。设置范围是应用连接池的 MySQL 会话，服务器的全局默认值保持原配置。事务回滚和消息重试边界见[数据库结构中的 Inbox 章节](docs/数据库结构.md#13-rabbitmq-inbox-与锁等待策略)。
