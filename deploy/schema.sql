@@ -269,7 +269,8 @@ CREATE TABLE IF NOT EXISTS `mq_inbox` (
     `queue_id` BIGINT NOT NULL,
     `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_queue_message` (`queue_id`, `message_id`)
+    UNIQUE KEY `uk_queue_message` (`queue_id`, `message_id`),
+    KEY `idx_mq_inbox_create_time_id` (`create_time`, `id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS `mq_outbox` (

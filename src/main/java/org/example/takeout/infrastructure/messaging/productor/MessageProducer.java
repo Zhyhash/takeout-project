@@ -53,20 +53,12 @@ public class MessageProducer {
         this.publishStateTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
+    //这玩意已经没用了，不过我们目前保留他，万一以后有用呢
+    @Deprecated
     public <T extends BaseMessage> void publish(String exchange, String routingKey, String messageType, T message) {
-        Assert.notNull(message, "Message must not be null");
-        Assert.hasText(message.getMessageId(), "Message ID must not be blank");
-        Assert.hasText(messageType, "Message type must not be blank");
-        Assert.isTrue(payloadTypeFor(messageType).isInstance(message), "Message does not match its registered type");
-
+        validateMessage(messageType, message);
         Outbox candidate = buildOutbox(exchange, routingKey, messageType, message);
-        Outbox stored = outboxTransaction.execute(status -> {
-            Outbox existing = outboxMapper.insertOrSelect(candidate);
-            if (existing != candidate) {
-                verifySameMessage(candidate, existing);
-            }
-            return existing;
-        });
+        Outbox stored = persistOutbox(candidate);
         if (stored != candidate) {
             return;
         }
@@ -84,6 +76,28 @@ public class MessageProducer {
                 }
             });
         }
+    }
+
+    public <T extends BaseMessage> void enqueue(String exchange, String routingKey, String messageType, T message) {
+        validateMessage(messageType, message);
+        persistOutbox(buildOutbox(exchange, routingKey, messageType, message));
+    }
+
+    private <T extends BaseMessage> void validateMessage(String messageType, T message) {
+        Assert.notNull(message, "Message must not be null");
+        Assert.hasText(message.getMessageId(), "Message ID must not be blank");
+        Assert.hasText(messageType, "Message type must not be blank");
+        Assert.isTrue(payloadTypeFor(messageType).isInstance(message), "Message does not match its registered type");
+    }
+
+    private Outbox persistOutbox(Outbox candidate) {
+        return outboxTransaction.execute(status -> {
+            Outbox existing = outboxMapper.insertOrSelect(candidate);
+            if (existing != candidate) {
+                verifySameMessage(candidate, existing);
+            }
+            return existing;
+        });
     }
 
     public void dispatch(Outbox outbox) {

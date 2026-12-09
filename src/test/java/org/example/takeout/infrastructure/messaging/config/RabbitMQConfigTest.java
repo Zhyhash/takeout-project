@@ -63,19 +63,34 @@ class RabbitMQConfigTest {
                     Message legacyMessage = new Message("""
                             {"messageId":"event-1","orderId":42,"userId":10001,"createTime":"2026-12-04T12:30:15.123"}
                             """.getBytes(StandardCharsets.UTF_8), message.getMessageProperties());
-                    assertThat(converter.fromMessage(legacyMessage)).isEqualTo(order);
+                    OrderMessage messageWithUserId = (OrderMessage) converter.fromMessage(legacyMessage);
+                    assertThat(messageWithUserId).isNotEqualTo(order);
+                    assertThat(messageWithUserId.getUserId()).isEqualTo(10001L);
+
+                    OrderMessage orderWithUserId = new OrderMessage("event-2", 43L,
+                            LocalDateTime.of(2026, 12, 4, 12, 30, 15, 123_000_000));
+                    orderWithUserId.setUserId(10002L);
+                    Message messageWithUserIdPayload = converter.toMessage(orderWithUserId, new MessageProperties());
+                    assertThat(new String(messageWithUserIdPayload.getBody(), StandardCharsets.UTF_8))
+                            .contains("\"userId\":10002");
+                    assertThat(converter.fromMessage(messageWithUserIdPayload)).isEqualTo(orderWithUserId);
+
+                    Message legacyMessageWithoutUserId = new Message("""
+                            {"messageId":"event-1","orderId":42,"createTime":"2026-12-04T12:30:15.123"}
+                            """.getBytes(StandardCharsets.UTF_8), message.getMessageProperties());
+                    assertThat(converter.fromMessage(legacyMessageWithoutUserId)).isEqualTo(order);
 
                     RabbitListenerEndpointRegistry registry = context.getBean(RabbitListenerEndpointRegistry.class);
                     assertThat(registry.getListenerContainers()).singleElement().satisfies(container -> {
                         ChannelAwareMessageListener listener = (ChannelAwareMessageListener) container.getMessageListener();
                         listener.onMessage(legacyMessage, null);
                         OrderListener orderListener = context.getBean(OrderListener.class);
-                        assertThat(orderListener.receivedOrder).isEqualTo(order);
+                        assertThat(orderListener.receivedOrder.getUserId()).isEqualTo(10001L);
 
                         orderListener.receivedOrder = null;
                         MessageProperties legacyOutboxProperties = new MessageProperties();
                         legacyOutboxProperties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
-                        listener.onMessage(new Message(legacyMessage.getBody(), legacyOutboxProperties), null);
+                        listener.onMessage(new Message(legacyMessageWithoutUserId.getBody(), legacyOutboxProperties), null);
                         assertThat(orderListener.receivedOrder).isEqualTo(order);
                     });
                 });

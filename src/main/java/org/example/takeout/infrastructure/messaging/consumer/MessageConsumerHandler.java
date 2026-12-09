@@ -4,7 +4,6 @@ import com.rabbitmq.client.Channel;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
-import org.example.takeout.infrastructure.messaging.exception.RetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.message.BaseMessage;
 import org.example.takeout.infrastructure.messaging.message.MessageProcessor;
@@ -49,9 +48,6 @@ public class MessageConsumerHandler {
                 ack = tryConsume(message, queueId, processor);
                 requeue = !ack;
             }
-
-        } catch (RetryableException e) {
-            requeue = true;
         } catch (NonRetryableException e) {
             requeue = false;
         } catch (Exception e) {

@@ -1,11 +1,12 @@
 package org.example.takeout.Order.messaging.consumer;
 
 import com.rabbitmq.client.Channel;
+import org.example.takeout.Common.Exception.BusinessException;
+import org.example.takeout.Common.Result.ResultCodeEnum;
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.infrastructure.messaging.consumer.MessageConsumerHandler;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
-import org.example.takeout.infrastructure.messaging.exception.RetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
 import org.junit.jupiter.api.BeforeEach;
@@ -123,10 +124,10 @@ class OrderCreatedConsumerTest {
     }
 
     @Test
-    void retryableExceptionIsRejectedForConfiguredBrokerRetry() throws Exception {
+    void databaseBusinessExceptionIsRejectedForConfiguredBrokerRetry() throws Exception {
         givenQueueId(QUEUE_ID);
         when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any()))
-                .thenThrow(new RetryableException("temporary failure"));
+                .thenThrow(new BusinessException(ResultCodeEnum.DATABASE_ERROR, "订单明细保存失败"));
 
         consumer.handle(orderMessage, channel, rawMessage);
 

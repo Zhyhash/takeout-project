@@ -3,6 +3,8 @@ package org.example.takeout.api;
 import com.github.pagehelper.PageInfo;
 import org.example.takeout.Cart.DTO.AddCartDTO;
 import org.example.takeout.Cart.DTO.UpdateCartDTO;
+import org.example.takeout.Common.Exception.BusinessException;
+import org.example.takeout.Common.Result.ResultCodeEnum;
 import org.example.takeout.Common.Utils.MyScurity.JWTUtils;
 import org.example.takeout.Order.DTO.CreateOrderDTO;
 import org.junit.jupiter.api.Test;
@@ -387,15 +389,16 @@ class CartOrderApiTest extends AbstractMockMvcApiTest {
     }
 
     @Test
-    void createOrderReturnsBusinessErrorWhenCartEmpty() throws Exception {
-        when(orderService.createOrder(any(CreateOrderDTO.class))).thenThrow(businessError("cart empty"));
+    void createOrderReturnsCartEmptyCodeForBusinessError() throws Exception {
+        when(orderService.createOrder(any(CreateOrderDTO.class)))
+                .thenThrow(new BusinessException(ResultCodeEnum.CART_EMPTY, "购物车为空，无法创建订单"));
 
         mockMvc.perform(post("/order")
                         .header("Authorization", userBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(json(orderDTO())))
                 .andExpect(status().isOk())
-                .andExpect(resultCode(BUSINESS_ERROR));
+                .andExpect(resultCode(ResultCodeEnum.CART_EMPTY.getCode()));
     }
 
     @Test

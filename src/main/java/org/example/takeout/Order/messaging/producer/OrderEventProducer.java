@@ -20,4 +20,13 @@ public class OrderEventProducer {
                 message
         );
     }
+
+    public void enqueueOrderCreated(OrderMessage message) {
+        messageProducer.enqueue(
+                OrderRabbitMQConfig.ORDER_EXCHANGE,
+                OrderRabbitMQConfig.ORDER_ROUTING_KEY,
+                OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE,
+                message
+        );
+    }
 }

@@ -14,7 +14,9 @@ import org.example.takeout.Order.Entity.Order;
 import org.example.takeout.Order.Mapper.OrderConvertor;
 import org.example.takeout.Order.Mapper.OrderMapper;
 import org.example.takeout.Order.Support.OrderRequestFingerprint;
+import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.example.takeout.dataFactory.TestDataFactory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +43,7 @@ class OrderTransactionExecutorIdempotencyTest {
     @Mock private OrderConvertor orderConvertor;
     @Mock private OrderMapper orderMapper;
     @Mock private CartCommandService cartCommandService;
+    @Mock private OrderEventProducer orderEventProducer;
     @InjectMocks private OrderTransactionExecutor executor;
 
     private CreateOrderDTO request;
@@ -68,6 +71,11 @@ class OrderTransactionExecutorIdempotencyTest {
         when(orderMapper.insert(any(Order.class))).thenThrow(duplicateKey);
     }
 
+    @AfterEach
+    void duplicateRequestDoesNotPublishOrderCreated() {
+        verifyNoInteractions(orderEventProducer);
+    }
+
     @Test
     void concurrentSameParametersReturnCommittedOrderWithoutFurtherSideEffects() {
         Order committed = committedOrder(requestHash);
@@ -85,6 +93,7 @@ class OrderTransactionExecutorIdempotencyTest {
 
         assertLookupUsesOriginalUniqueKey();
         verifyNoInteractions(cartCommandService, orderItemService);
+        verifyNoInteractions(orderEventProducer);
     }
 
     @Test
@@ -104,6 +113,7 @@ class OrderTransactionExecutorIdempotencyTest {
         assertEquals("同一 requestId 不能携带不同下单参数，请使用新的 requestId", exception.getMessage());
         assertLookupUsesOriginalUniqueKey();
         verifyNoInteractions(cartCommandService, orderItemService);
+        verifyNoInteractions(orderEventProducer);
     }
 
     @Test

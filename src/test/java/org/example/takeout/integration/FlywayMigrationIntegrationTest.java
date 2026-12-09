@@ -9,6 +9,7 @@ import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.Rider.DTO.RiderLoginDTO;
 import org.example.takeout.User.DTO.LoginDTO;
+import org.example.takeout.infrastructure.messaging.inbox.InboxMapper;
 import org.example.takeout.infrastructure.messaging.productor.MessageProducer;
 import org.example.takeout.infrastructure.messaging.outbox.Outbox;
 import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
@@ -75,6 +76,55 @@ class FlywayMigrationIntegrationTest {
             "income_record", "merchant", "order_item", "orders", "product", "rider", "user");
 
     @Test
+    void inboxMigrationAddsRetentionIndexAndMapperDeletesOldestExpiredRowsInBoundedBatches() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261207.1", true, "1").migrate();
+            assertThat(database.scalar("SELECT COUNT(*) FROM information_schema.statistics "
+                    + "WHERE table_schema = DATABASE() AND table_name = 'mq_inbox' "
+                    + "AND index_name = 'idx_mq_inbox_create_time_id'"))
+                    .isEqualTo("0");
+
+            database.execute("""
+                    INSERT INTO mq_inbox (queue_id, message_id, create_time)
+                    VALUES
+                        (1, 'inbox-tie-first', TIMESTAMPADD(DAY, -8, CURRENT_TIMESTAMP)),
+                        (1, 'inbox-tie-second', TIMESTAMPADD(DAY, -8, CURRENT_TIMESTAMP)),
+                        (1, 'inbox-oldest', TIMESTAMPADD(DAY, -9, CURRENT_TIMESTAMP)),
+                        (1, 'inbox-seven-days', TIMESTAMPADD(DAY, -7, CURRENT_TIMESTAMP)),
+                        (1, 'inbox-six-days', TIMESTAMPADD(DAY, -6, CURRENT_TIMESTAMP)),
+                        (1, 'inbox-current', CURRENT_TIMESTAMP)
+                    """);
+            assertThat(database.scalar("SELECT COUNT(*) FROM mq_inbox")).isEqualTo("6");
+
+            Flyway migration = database.flyway("20261209", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("SELECT column_name FROM information_schema.statistics "
+                    + "WHERE table_schema = DATABASE() AND table_name = 'mq_inbox' "
+                    + "AND index_name = 'idx_mq_inbox_create_time_id' ORDER BY seq_in_index"))
+                    .containsExactly(row("create_time"), row("id"));
+            assertThat(database.scalar("SELECT COUNT(*) FROM mq_inbox")).isEqualTo("6");
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+
+            var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
+            var mybatis = new MybatisPlusConfig();
+            var sessionFactory = mybatis.sqlSessionFactory(dataSource, mybatis.mybatisPlusInterceptor(),
+                    mybatis.metaObjectHandler());
+            sessionFactory.getConfiguration().addMapper(InboxMapper.class);
+            InboxMapper inboxMapper = new SqlSessionTemplate(sessionFactory).getMapper(InboxMapper.class);
+
+            assertThat(inboxMapper.deleteExpiredRecords(2)).isEqualTo(2);
+            assertThat(database.rows("SELECT message_id FROM mq_inbox ORDER BY create_time, id"))
+                    .containsExactly(row("inbox-tie-second"), row("inbox-seven-days"),
+                            row("inbox-six-days"), row("inbox-current"));
+
+            assertThat(inboxMapper.deleteExpiredRecords(2)).isEqualTo(2);
+            assertThat(database.rows("SELECT message_id FROM mq_inbox ORDER BY create_time, id"))
+                    .containsExactly(row("inbox-six-days"), row("inbox-current"));
+            assertThat(inboxMapper.deleteExpiredRecords(2)).isZero();
+        }
+    }
+
+    @Test
     void outboxMigrationAddsPublishStorageAndMapperCanRoundTripJson() throws Exception {
         try (TestDatabase database = TestDatabase.create()) {
             database.flyway("20261205.1", true, "1").migrate();
@@ -131,6 +181,73 @@ class FlywayMigrationIntegrationTest {
                     VALUES ('order-created-42', '', '', '{}')
                     """)).isInstanceOf(SQLIntegrityConstraintViolationException.class);
             assertThat(flyway.migrate().migrationsExecuted).isZero();
+        }
+    }
+
+    @Test
+    void backfillsUserIdIntoPendingOrderCreatedPayloadsWithoutChangingSentOrUnmatchedMessages() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261209", true, "1").migrate();
+            insertUser(database, 1);
+            insertUser(database, 2);
+            insertMerchant(database, 10, 7);
+            database.execute("""
+                    INSERT INTO orders (id, order_no, user_id, merchant_id, merchant_name, total_amount,
+                        status, receiver_name, receiver_phone, receiver_address, request_id, request_hash)
+                    VALUES
+                        (41, 'user-id-order-41', 1, 10, 'merchant', 12.50, 0,
+                            'receiver', '13800000001', 'address', 'request-41', REPEAT('a', 64)),
+                        (42, 'user-id-order-42', 2, 10, 'merchant', 12.50, 0,
+                            'receiver', '13800000002', 'address', 'request-42', REPEAT('b', 64)),
+                        (43, 'user-id-order-43', 2, 10, 'merchant', 12.50, 0,
+                            'receiver', '13800000002', 'address', 'request-43', REPEAT('c', 64))
+                    """);
+            database.execute("""
+                    INSERT INTO mq_outbox (message_id, message_type, `exchange`, routing_key, payload, is_finish)
+                    VALUES
+                        ('backfill-typed', 'order.created', 'order.exchange', 'order.created', '{"orderId":41}', FALSE),
+                        ('backfill-legacy', NULL, 'order.exchange', 'order.created', '{"orderId":42}', FALSE),
+                        ('backfill-existing-user', 'order.created', 'order.exchange', 'order.created',
+                            '{"orderId":43,"userId":999}', FALSE),
+                        ('backfill-null-user', 'order.created', 'order.exchange', 'order.created',
+                            '{"orderId":43,"userId":null}', FALSE),
+                        ('backfill-sent', 'order.created', 'order.exchange', 'order.created', '{"orderId":41}', TRUE),
+                        ('backfill-other-exchange', NULL, 'other.exchange', 'order.created', '{"orderId":41}', FALSE),
+                        ('backfill-other-route', 'order.created', 'order.exchange', 'other.route', '{"orderId":41}', FALSE),
+                        ('backfill-other-type', 'other.type', 'order.exchange', 'order.created', '{"orderId":41}', FALSE),
+                        ('backfill-string-order-id', 'order.created', 'order.exchange', 'order.created',
+                            '{"orderId":"41"}', FALSE),
+                        ('backfill-missing-order', 'order.created', 'order.exchange', 'order.created',
+                            '{"orderId":99999}', FALSE),
+                        ('backfill-missing-order-id', 'order.created', 'order.exchange', 'order.created', '{}', FALSE)
+                    """);
+
+            Flyway migration = database.flyway("20261209.1", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+
+            assertThat(database.rows("SELECT message_id, JSON_UNQUOTE(JSON_EXTRACT(payload, '$.userId')) "
+                    + "FROM mq_outbox WHERE message_id IN ('backfill-typed', 'backfill-legacy', "
+                    + "'backfill-existing-user', 'backfill-null-user') ORDER BY message_id"))
+                    .containsExactly(
+                            row("backfill-existing-user", "999"),
+                            row("backfill-legacy", "2"),
+                            row("backfill-null-user", "2"),
+                            row("backfill-typed", "1"));
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-sent'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-other-exchange'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-other-route'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-other-type'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-string-order-id'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-missing-order'")).isEqualTo("0");
+            assertThat(database.scalar("SELECT JSON_CONTAINS_PATH(payload, 'one', '$.userId') "
+                    + "FROM mq_outbox WHERE message_id = 'backfill-missing-order-id'")).isEqualTo("0");
+            assertThat(migration.migrate().migrationsExecuted).isZero();
         }
     }
 

@@ -1,7 +1,7 @@
 package org.example.takeout.Order.messaging.message;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 import org.example.takeout.infrastructure.messaging.message.BaseMessage;
@@ -9,12 +9,14 @@ import org.example.takeout.infrastructure.messaging.message.BaseMessage;
 import java.time.LocalDateTime;
 
 @Data
-@JsonIgnoreProperties("userId")
 public class OrderMessage implements BaseMessage {
 
     private String messageId;
 
     private Long orderId;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long userId;
 
     private LocalDateTime createTime;
 

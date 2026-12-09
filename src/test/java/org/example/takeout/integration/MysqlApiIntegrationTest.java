@@ -39,8 +39,10 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -74,6 +76,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.username=root",
         "spring.datasource.password=root",
         "spring.sql.init.mode=never",
+        "outbox.dispatch.interval-ms=3600000",
         "jwt.secret=test-secret-key-at-least-32-characters-long!!",
         "jwt.expire-days=7"
 })
@@ -400,10 +403,15 @@ class MysqlApiIntegrationTest {
                 "select count(*) from cart where user_id = ?",
                 Integer.class,
                 seed.userId());
+        Integer eventCount = jdbcTemplate.queryForObject(
+                "select count(*) from mq_outbox where message_id = ? and message_type = 'order.created' and is_finish = false",
+                Integer.class,
+                "order.created:" + seed.orderId());
 
         assertThat(orderCount).isEqualTo(1);
         assertThat(itemCount).isEqualTo(1);
         assertThat(cartCount).isZero();
+        assertThat(eventCount).isEqualTo(1);
         assertThat(CartHeaderTestFixture.merchantId(jdbcTemplate, seed.userId())).isNull();
     }
 
@@ -566,6 +574,7 @@ class MysqlApiIntegrationTest {
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM orders WHERE user_id = ?",
                 Integer.class, user.id())).isZero();
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM order_item", Integer.class)).isZero();
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mq_outbox", Integer.class)).isZero();
         assertThat(jdbcTemplate.queryForObject("SELECT quantity FROM cart WHERE id = ?",
                 Integer.class, cartItemId)).isEqualTo(1);
         assertThat(jdbcTemplate.queryForObject("SELECT stock FROM product WHERE id = ?",
@@ -1365,6 +1374,12 @@ class MysqlApiIntegrationTest {
     }
 
     private void recreateSchema() {
+        new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V20261207__create_mq_outbox.sql"),
+                new ClassPathResource("db/migration/V20261207_1__add_mq_outbox_message_type.sql"))
+                .execute(jdbcTemplate.getDataSource());
+        jdbcTemplate.update("DELETE FROM mq_outbox");
+
         jdbcTemplate.execute("""
                 CREATE TABLE IF NOT EXISTS `cache_invalidation_task` (
                     `id` bigint NOT NULL AUTO_INCREMENT,

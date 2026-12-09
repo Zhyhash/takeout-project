@@ -24,6 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -92,6 +93,33 @@ class MessageProducerTest {
         );
         assertThat(correlationCaptor.getValue().getFuture().isDone()).isTrue();
         verify(outboxMapper).updateToFinish(42L);
+    }
+
+    @Test
+    void orderPublisherCanEnqueueWithoutDispatchingInsideTheCurrentTransaction() throws Exception {
+        JsonMapper objectMapper = JsonMapper.builder().build();
+        MessageProducer messageProducer = messageProducer(objectMapper);
+        OrderEventProducer orderEventProducer = new OrderEventProducer(messageProducer);
+        OrderMessage message = orderMessage();
+        when(outboxMapper.insertOrSelect(any(Outbox.class))).thenAnswer(invocation -> {
+            Outbox outbox = invocation.getArgument(0);
+            outbox.setId(42L);
+            return outbox;
+        });
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+
+        orderEventProducer.enqueueOrderCreated(message);
+
+        ArgumentCaptor<Outbox> outboxCaptor = ArgumentCaptor.forClass(Outbox.class);
+        verify(outboxMapper).insertOrSelect(outboxCaptor.capture());
+        Outbox outbox = outboxCaptor.getValue();
+        assertThat(outbox.getMessageType()).isEqualTo(OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE);
+        assertThat(objectMapper.readValue(outbox.getPayload(), OrderMessage.class)).isEqualTo(message);
+        assertThat(TransactionSynchronizationManager.getSynchronizations()).isEmpty();
+        verifyNoInteractions(rabbitTemplate);
+        verify(outboxMapper, never()).claimForPublish(anyLong(), anyBoolean());
+        verify(outboxMapper, never()).updateToFinish(anyLong());
     }
 
     @Test
