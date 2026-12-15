@@ -151,7 +151,20 @@ public class MessageProducer {
         }
 
         BaseMessage message = objectMapper.readValue(outbox.getPayload(), payloadTypeFor(outbox.getMessageType()));
-        rabbitTemplate.convertAndSend(outbox.getExchange(), outbox.getRoutingKey(), message, correlationData);
+        //保证每一个message都有messageID，通过回调接口将message赋予ID
+        //保证里面的MessageProperties有数值（Message结构为MessageProperties+Body，Body里面有JSON数据）
+        //我们不从JSON里面拿数据，因为可能构造异常，直接放入MessageProperties里面
+        rabbitTemplate.convertAndSend(
+                outbox.getExchange(),
+                outbox.getRoutingKey(),
+                message,
+                amqpMessage -> {
+                    amqpMessage.getMessageProperties()
+                            .setMessageId(outbox.getMessageId());
+                    return amqpMessage;
+                },
+                correlationData
+        );
     }
 
     private Class<? extends BaseMessage> payloadTypeFor(String messageType) {

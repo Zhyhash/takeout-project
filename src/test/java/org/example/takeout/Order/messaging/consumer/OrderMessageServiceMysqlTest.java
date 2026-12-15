@@ -5,10 +5,14 @@ import org.apache.ibatis.annotations.Mapper;
 import org.example.takeout.Config.MybatisPlusConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.infrastructure.messaging.consumer.MessageConsumerHandler;
+import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
+import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureClassifier;
+import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureMapper;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.inbox.InboxMapper;
 import org.example.takeout.infrastructure.messaging.queue.MqQueueMapper;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -20,13 +24,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
@@ -56,10 +58,9 @@ class OrderMessageServiceMysqlTest {
 
     private static final String MESSAGE_ID = "order-created-42";
     private static final long ORDER_ID = 42L;
-    private static final long ORDER_QUEUE_ID = 11L;
-    private static final long OTHER_QUEUE_ID = 12L;
     private static final long DELIVERY_TAG = 804L;
     private static final String ORDER_QUEUE = "order.created.queue";
+    private static final String OTHER_QUEUE = "other.order.queue";
 
     @Autowired
     private OrderMessageService orderMessageService;
@@ -71,25 +72,54 @@ class OrderMessageServiceMysqlTest {
     private OrderCreatedConsumer consumer;
 
     @Autowired
+    private FailureRecorder failureRecorder;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     @Autowired
     private DataSource dataSource;
 
+    private long orderQueueId;
+    private long otherQueueId;
+
     @BeforeEach
-    void resetMigrationTables() {
+    void resetInbox() {
         jdbcTemplate.update("DELETE FROM mq_inbox");
-        jdbcTemplate.update("DELETE FROM mq_queue");
-        jdbcTemplate.update("INSERT INTO mq_queue (id, queue_name) VALUES (?, ?), (?, ?)",
-                ORDER_QUEUE_ID, ORDER_QUEUE, OTHER_QUEUE_ID, "other.order.queue");
+        jdbcTemplate.update("DELETE FROM mq_message_failure");
+        orderQueueId = jdbcTemplate.queryForObject("SELECT id FROM mq_queue WHERE queue_name = ?", Long.class, ORDER_QUEUE);
+        otherQueueId = jdbcTemplate.queryForObject("SELECT id FROM mq_queue WHERE queue_name = ?", Long.class, OTHER_QUEUE);
+    }
+
+    @Test
+    void latestFailureReplacesOnlyTheSameQueueAndMessage() {
+        failureRecorder.record(MESSAGE_ID, ORDER_QUEUE, new IllegalStateException("first"));
+        failureRecorder.record(MESSAGE_ID, OTHER_QUEUE, new IllegalStateException("other"));
+        LocalDateTime firstFailure = jdbcTemplate.queryForObject(
+                "SELECT failed_at FROM mq_message_failure WHERE source_queue = ?", LocalDateTime.class, ORDER_QUEUE);
+
+        failureRecorder.record(MESSAGE_ID, ORDER_QUEUE, new CannotAcquireLockException("retry"));
+
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mq_message_failure", Integer.class)).isEqualTo(2);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT failure_detail FROM mq_message_failure WHERE source_queue = ?", String.class, OTHER_QUEUE))
+                .isEqualTo("other");
+        var saved = jdbcTemplate.queryForMap(
+                "SELECT * FROM mq_message_failure WHERE source_queue = ? AND message_id = ?", ORDER_QUEUE, MESSAGE_ID);
+        assertThat(saved).containsEntry("exception_type", CannotAcquireLockException.class.getName())
+                .containsEntry("failure_reason", "DATABASE_TIMEOUT")
+                .containsEntry("failure_detail", "retry");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT failed_at FROM mq_message_failure WHERE source_queue = ?", LocalDateTime.class, ORDER_QUEUE))
+                .isAfter(firstFailure);
     }
 
     @Test
     void mapperWritesToInboxTableCreatedByProductionMigration() throws Exception {
-        assertThat(inboxConsumeService.consume(orderMessage(), ORDER_QUEUE_ID,
+        assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
                 orderMessageService::processOrder)).isTrue();
 
-        assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+        assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
     }
 
     @Nested
@@ -106,7 +136,7 @@ class OrderMessageServiceMysqlTest {
             Channel channel = mock(Channel.class);
             doAnswer(invocation -> {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+                assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
                 return null;
             }).when(channel).basicAck(DELIVERY_TAG, false);
 
@@ -115,18 +145,18 @@ class OrderMessageServiceMysqlTest {
             verify(message).getOrderId();
             verify(channel).basicAck(DELIVERY_TAG, false);
             verifyNoMoreInteractions(channel);
-            assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+            assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
         void duplicateCompositeKeySkipsProcessingAndConsumerAcknowledges() throws Exception {
             jdbcTemplate.update("INSERT INTO mq_inbox (queue_id, message_id) VALUES (?, ?)",
-                    ORDER_QUEUE_ID, MESSAGE_ID);
+                    orderQueueId, MESSAGE_ID);
             OrderMessage message = spy(orderMessage());
             doReturn("duplicate order delivery").when(message).toString();
             Channel channel = mock(Channel.class);
 
-            assertThatThrownBy(() -> inboxConsumeService.consume(message, ORDER_QUEUE_ID,
+            assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
                     orderMessageService::processOrder))
                     .isInstanceOf(DuplicateKeyException.class);
             consumer.handle(message, channel, rawDelivery());
@@ -134,7 +164,7 @@ class OrderMessageServiceMysqlTest {
             verify(message, never()).getOrderId();
             verify(channel).basicAck(DELIVERY_TAG, false);
             verifyNoMoreInteractions(channel);
-            assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+            assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
@@ -146,14 +176,14 @@ class OrderMessageServiceMysqlTest {
                 throw processingFailure;
             }).when(message).getOrderId();
 
-            assertThatThrownBy(() -> inboxConsumeService.consume(message, ORDER_QUEUE_ID,
+            assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
                     orderMessageService::processOrder))
                     .isSameAs(processingFailure);
 
             assertThat(queueIdsForMessage()).isEmpty();
-            assertThat(inboxConsumeService.consume(orderMessage(), ORDER_QUEUE_ID,
+            assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
                     orderMessageService::processOrder)).isTrue();
-            assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+            assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
@@ -161,14 +191,14 @@ class OrderMessageServiceMysqlTest {
             OrderMessage firstDelivery = spy(orderMessage());
             OrderMessage secondDelivery = spy(orderMessage());
 
-            assertThat(inboxConsumeService.consume(firstDelivery, ORDER_QUEUE_ID,
+            assertThat(inboxConsumeService.consume(firstDelivery, orderQueueId,
                     orderMessageService::processOrder)).isTrue();
-            assertThat(inboxConsumeService.consume(secondDelivery, OTHER_QUEUE_ID,
+            assertThat(inboxConsumeService.consume(secondDelivery, otherQueueId,
                     orderMessageService::processOrder)).isTrue();
 
             verify(firstDelivery).getOrderId();
             verify(secondDelivery).getOrderId();
-            assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID, OTHER_QUEUE_ID);
+            assertThat(queueIdsForMessage()).containsExactly(orderQueueId, otherQueueId);
         }
 
         @Test
@@ -181,11 +211,11 @@ class OrderMessageServiceMysqlTest {
                 lockingConnection.setAutoCommit(false);
                 try (var insert = lockingConnection.prepareStatement(
                         "INSERT INTO mq_inbox (queue_id, message_id) VALUES (?, ?)")) {
-                    insert.setLong(1, ORDER_QUEUE_ID);
+                    insert.setLong(1, orderQueueId);
                     insert.setString(2, MESSAGE_ID);
                     assertThat(insert.executeUpdate()).isEqualTo(1);
 
-                    assertThatThrownBy(() -> inboxConsumeService.consume(message, ORDER_QUEUE_ID,
+                    assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
                             orderMessageService::processOrder))
                             .isInstanceOf(CannotAcquireLockException.class)
                             .rootCause().isInstanceOfSatisfying(SQLException.class,
@@ -202,9 +232,9 @@ class OrderMessageServiceMysqlTest {
             }
 
             assertThat(queueIdsForMessage()).isEmpty();
-            assertThat(inboxConsumeService.consume(orderMessage(), ORDER_QUEUE_ID,
+            assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
                     orderMessageService::processOrder)).isTrue();
-            assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+            assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
@@ -219,6 +249,10 @@ class OrderMessageServiceMysqlTest {
             doAnswer(invocation -> {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
                 assertThat(queueIdsForMessage()).isEmpty();
+                assertThat(jdbcTemplate.queryForObject("""
+                        SELECT failure_detail FROM mq_message_failure
+                        WHERE message_id = ? AND source_queue = ? AND failure_reason = 'DATABASE_TIMEOUT'
+                        """, String.class, MESSAGE_ID, ORDER_QUEUE)).isEqualTo("order processing lock wait timed out");
                 return null;
             }).when(channel).basicReject(DELIVERY_TAG, true);
 
@@ -231,7 +265,7 @@ class OrderMessageServiceMysqlTest {
 
     private void assertInboxInsertIsInActiveTransaction() {
         assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-        assertThat(queueIdsForMessage()).containsExactly(ORDER_QUEUE_ID);
+        assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
     }
 
     private List<Long> queueIdsForMessage() {
@@ -253,8 +287,10 @@ class OrderMessageServiceMysqlTest {
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement
     @Import({MybatisPlusConfig.class, OrderMessageService.class, InboxConsumeService.class,
-            MessageConsumerHandler.class, OrderCreatedConsumer.class, QueueService.class})
-    @MapperScan(basePackageClasses = {InboxMapper.class, MqQueueMapper.class}, annotationClass = Mapper.class)
+            MessageConsumerHandler.class, OrderCreatedConsumer.class, QueueService.class,
+            FailureRecorder.class, MessageFailureClassifier.class})
+    @MapperScan(basePackageClasses = {InboxMapper.class, MqQueueMapper.class, MessageFailureMapper.class},
+            annotationClass = Mapper.class)
     static class TestConfig {
 
         @Bean
@@ -272,9 +308,12 @@ class OrderMessageServiceMysqlTest {
                     serverUrl + schema + options + "&sessionVariables=innodb_lock_wait_timeout=1", user, password);
             TestDatabase database = new TestDatabase(admin, schema, dataSource);
             try {
-                new ResourceDatabasePopulator(
-                        new ClassPathResource("db/migration/V20261205__create_mq_inbox.sql"),
-                        new ClassPathResource("db/migration/V20261205_1__create_mq_queue.sql")).execute(dataSource);
+                Flyway.configure()
+                        .dataSource(dataSource)
+                        .load()
+                        .migrate();
+                new JdbcTemplate(dataSource).update(
+                        "INSERT INTO mq_queue (queue_name) VALUES (?)", OTHER_QUEUE);
                 return database;
             } catch (RuntimeException failure) {
                 try {

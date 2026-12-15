@@ -6,6 +6,7 @@ import org.example.takeout.Common.Result.ResultCodeEnum;
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.infrastructure.messaging.consumer.MessageConsumerHandler;
+import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
@@ -50,6 +51,9 @@ class OrderCreatedConsumerTest {
     private InboxConsumeService inboxConsumeService;
 
     @Mock
+    private FailureRecorder failureRecorder;
+
+    @Mock
     private OrderMessageService orderMessageService;
 
     @Mock
@@ -61,7 +65,7 @@ class OrderCreatedConsumerTest {
 
     @BeforeEach
     void setUp() {
-        MessageConsumerHandler consumerHandler = new MessageConsumerHandler(queueService, inboxConsumeService);
+        MessageConsumerHandler consumerHandler = new MessageConsumerHandler(queueService, inboxConsumeService, failureRecorder);
         consumer = new OrderCreatedConsumer(consumerHandler, orderMessageService);
         orderMessage = new OrderMessage("event-1", 42L,
                 LocalDateTime.of(2026, 12, 6, 10, 30));
@@ -105,6 +109,7 @@ class OrderCreatedConsumerTest {
 
         consumer.handle(orderMessage, channel, rawMessage);
 
+        verifyNoInteractions(failureRecorder);
         verify(inboxConsumeService).consume(eq(orderMessage), eq(QUEUE_ID), any());
         verify(channel).basicAck(DELIVERY_TAG, false);
         verifyNoMoreInteractions(channel);
@@ -113,11 +118,12 @@ class OrderCreatedConsumerTest {
     @Test
     void lockWaitTimeoutIsRejectedForRetry() throws Exception {
         givenQueueId(QUEUE_ID);
-        when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any()))
-                .thenThrow(new CannotAcquireLockException("lock wait timeout"));
+        CannotAcquireLockException failure = new CannotAcquireLockException("lock wait timeout");
+        when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any())).thenThrow(failure);
 
         consumer.handle(orderMessage, channel, rawMessage);
 
+        verify(failureRecorder).record("event-1", QUEUE_NAME, failure);
         verify(inboxConsumeService).consume(eq(orderMessage), eq(QUEUE_ID), any());
         verify(channel).basicReject(DELIVERY_TAG, true);
         verifyNoMoreInteractions(channel);
@@ -139,13 +145,28 @@ class OrderCreatedConsumerTest {
     @Test
     void nonRetryableExceptionIsRejectedWithoutRequeue() throws Exception {
         givenQueueId(QUEUE_ID);
-        when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any()))
-                .thenThrow(new NonRetryableException("invalid message"));
+        NonRetryableException failure = new NonRetryableException("invalid message");
+        when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any())).thenThrow(failure);
+        doThrow(new IllegalStateException("record failed")).when(failureRecorder).record("event-1", QUEUE_NAME, failure);
 
         consumer.handle(orderMessage, channel, rawMessage);
 
+        verify(failureRecorder).record("event-1", QUEUE_NAME, failure);
         verify(inboxConsumeService).consume(eq(orderMessage), eq(QUEUE_ID), any());
         verify(channel).basicReject(DELIVERY_TAG, false);
+        verifyNoMoreInteractions(channel);
+    }
+
+    @Test
+    void queueLookupFailureIsRecordedByQueueNameAndRequeuedEvenIfRecordingFails() throws Exception {
+        IllegalStateException failure = new IllegalStateException("queue lookup failed");
+        when(queueService.selectByQueueName(QUEUE_NAME)).thenThrow(failure);
+        doThrow(new IllegalStateException("record failed")).when(failureRecorder).record("event-1", QUEUE_NAME, failure);
+
+        consumer.handle(orderMessage, channel, rawMessage);
+
+        verify(failureRecorder).record("event-1", QUEUE_NAME, failure);
+        verify(channel).basicReject(DELIVERY_TAG, true);
         verifyNoMoreInteractions(channel);
     }
 

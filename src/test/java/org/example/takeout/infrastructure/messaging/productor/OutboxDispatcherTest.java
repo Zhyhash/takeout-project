@@ -13,6 +13,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.ReturnedMessage;
+import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -71,7 +72,7 @@ class OutboxDispatcherTest {
         verify(outboxMapper).claimForPublish(42L, true);
         ArgumentCaptor<OrderMessage> messageCaptor = ArgumentCaptor.forClass(OrderMessage.class);
         verify(rabbitTemplate).convertAndSend(eq("order.exchange"), eq("order.created"),
-                messageCaptor.capture(), any(CorrelationData.class));
+                messageCaptor.capture(), any(MessagePostProcessor.class), any(CorrelationData.class));
         assertThat(messageCaptor.getValue()).isEqualTo(new OrderMessage("event-42", 42L, null));
         verify(outboxMapper).updateToFinish(42L);
     }
@@ -94,7 +95,7 @@ class OutboxDispatcherTest {
         messageProducer().dispatch(orderOutbox(42L));
 
         verify(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
         verify(outboxMapper, never()).updateToFinish(42L);
     }
 
@@ -112,7 +113,7 @@ class OutboxDispatcherTest {
         messageProducer().dispatch(orderOutbox(42L));
 
         verify(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
         verify(outboxMapper, never()).updateToFinish(42L);
     }
 
@@ -124,7 +125,7 @@ class OutboxDispatcherTest {
         messageProducer().dispatch(orderOutbox(42L));
 
         verify(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
         verify(outboxMapper, never()).updateToFinish(42L);
     }
 
@@ -134,10 +135,10 @@ class OutboxDispatcherTest {
         when(outboxMapper.claimForPublish(42L, true)).thenReturn(1);
         BlockingQueue<CorrelationData> sentMessages = new LinkedBlockingQueue<>();
         doAnswer(invocation -> {
-            sentMessages.add(invocation.getArgument(3));
+            sentMessages.add(invocation.getArgument(4));
             return null;
         }).when(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
         ExecutorService executor = Executors.newSingleThreadExecutor();
 
         try {
@@ -163,7 +164,7 @@ class OutboxDispatcherTest {
         when(outboxMapper.claimForPublish(42L, true)).thenReturn(1);
         doThrow(new IllegalStateException("broker unavailable"))
                 .when(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                        any(OrderMessage.class), any(CorrelationData.class));
+                        any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
 
         messageProducer().dispatch(orderOutbox(42L));
 
@@ -203,23 +204,23 @@ class OutboxDispatcherTest {
 
     private void completeConfirm(boolean acknowledged, String reason, ReturnedMessage returned) {
         doAnswer(invocation -> {
-            CorrelationData correlationData = invocation.getArgument(3);
+            CorrelationData correlationData = invocation.getArgument(4);
             if (returned != null) {
                 correlationData.setReturned(returned);
             }
             correlationData.getFuture().complete(new CorrelationData.Confirm(acknowledged, reason));
             return null;
         }).when(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
     }
 
     private void failConfirm(Throwable failure) {
         doAnswer(invocation -> {
-            CorrelationData correlationData = invocation.getArgument(3);
+            CorrelationData correlationData = invocation.getArgument(4);
             correlationData.getFuture().completeExceptionally(failure);
             return null;
         }).when(rabbitTemplate).convertAndSend(anyString(), anyString(),
-                any(OrderMessage.class), any(CorrelationData.class));
+                any(OrderMessage.class), any(MessagePostProcessor.class), any(CorrelationData.class));
     }
 
     private static Outbox orderOutbox(long id) {

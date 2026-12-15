@@ -31,6 +31,7 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.amqp.core.MessagePostProcessor;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import tools.jackson.databind.json.JsonMapper;
@@ -121,6 +122,49 @@ class FlywayMigrationIntegrationTest {
             assertThat(database.rows("SELECT message_id FROM mq_inbox ORDER BY create_time, id"))
                     .containsExactly(row("inbox-six-days"), row("inbox-current"));
             assertThat(inboxMapper.deleteExpiredRecords(2)).isZero();
+        }
+    }
+
+    @Test
+    void messageFailureMigrationAddsLatestFailureTableToExistingDeadLetterSchema() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261213", true, "1").migrate();
+            assertThat(database.rows("SHOW TABLES LIKE 'mq_message_failure'")).isEmpty();
+
+            Flyway migration = database.flyway("20261214", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = DATABASE() AND table_name = 'mq_message_failure'
+                    ORDER BY ordinal_position
+                    """)).containsExactly(row("message_id"), row("source_queue"), row("exception_type"),
+                    row("failure_reason"), row("failure_detail"), row("failed_at"));
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+        }
+    }
+
+    @Test
+    void orderQueueRegistrationMigrationSeedsFreshQueueAndPreservesExistingQueueId() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261209.1", true, "1").migrate();
+            assertThat(database.rows("SELECT id, queue_name FROM mq_queue")).isEmpty();
+
+            Flyway migration = database.flyway("20261210", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("SELECT queue_name FROM mq_queue"))
+                    .containsExactly(row("order.created.queue"));
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+        }
+
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261209.1", true, "1").migrate();
+            database.execute("INSERT INTO mq_queue (id, queue_name) VALUES (42, 'order.created.queue')");
+
+            Flyway migration = database.flyway("20261210", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("SELECT id, queue_name FROM mq_queue"))
+                    .containsExactly(row("42", "order.created.queue"));
+            assertThat(migration.migrate().migrationsExecuted).isZero();
         }
     }
 
@@ -398,7 +442,7 @@ class FlywayMigrationIntegrationTest {
             doAnswer(invocation -> {
                 OrderMessage sentMessage = invocation.getArgument(2);
                 assertOutboxClaimCommitted(dataSource, sentMessage.getMessageId());
-                CorrelationData correlationData = invocation.getArgument(3);
+                CorrelationData correlationData = invocation.getArgument(4);
                 correlationData.getFuture().complete(new CorrelationData.Confirm(true, null));
                 publishCount.incrementAndGet();
                 return null;
@@ -406,6 +450,7 @@ class FlywayMigrationIntegrationTest {
                     eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
                     eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
                     any(OrderMessage.class),
+                    any(MessagePostProcessor.class),
                     any(CorrelationData.class)
             );
 
@@ -427,6 +472,7 @@ class FlywayMigrationIntegrationTest {
                         eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
                         eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
                         any(OrderMessage.class),
+                        any(MessagePostProcessor.class),
                         any(CorrelationData.class)
                 );
             });
@@ -438,6 +484,7 @@ class FlywayMigrationIntegrationTest {
                     eq(OrderRabbitMQConfig.ORDER_EXCHANGE),
                     eq(OrderRabbitMQConfig.ORDER_ROUTING_KEY),
                     any(OrderMessage.class),
+                    any(MessagePostProcessor.class),
                     any(CorrelationData.class)
             );
         }

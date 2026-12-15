@@ -290,6 +290,31 @@ CREATE TABLE IF NOT EXISTS `mq_outbox` (
     KEY `idx_mq_outbox_retry` (`is_finish`, `next_retry_time`, `id`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS `mq_message_failure` (
+    `message_id` VARCHAR(64) NOT NULL COMMENT '原始业务消息 ID',
+    `source_queue` VARCHAR(128) NOT NULL COMMENT '原始消费队列名',
+    `exception_type` VARCHAR(512) NOT NULL COMMENT 'Java 异常全限定类名',
+    `failure_reason` VARCHAR(64) NOT NULL COMMENT '规范化失败分类',
+    `failure_detail` VARCHAR(1024) NULL COMMENT '简要异常信息',
+    `failed_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '最近失败时间',
+    PRIMARY KEY (`source_queue`, `message_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT = '消息最近一次消费失败记录';
+
+CREATE TABLE IF NOT EXISTS `mq_dead_letter` (
+    `id` BIGINT NOT NULL AUTO_INCREMENT,
+    `message_id` VARCHAR(64) NOT NULL COMMENT '原始消息 ID',
+    `source_queue` VARCHAR(128) NOT NULL COMMENT '原始队列',
+    `exchange` VARCHAR(128) NOT NULL COMMENT '原始交换机',
+    `routing_key` VARCHAR(128) NOT NULL COMMENT '原始路由键',
+    `payload` LONGBLOB NOT NULL COMMENT '原始消息体，对应 RabbitMQ Message.getBody() 的字节，原样保存，不要求是合法 JSON',
+    `broker_metadata` JSON NULL COMMENT 'x-death 等 broker 元数据，可能为空',
+    `status` VARCHAR(16) NOT NULL DEFAULT 'PENDING' COMMENT '处理状态：PENDING/REPLAYING/REPLAYED/DISCARDED',
+    `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '收集时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_mq_dead_letter_source_message` (`source_queue`, `message_id`),
+    KEY `idx_mq_dead_letter_status_create_time` (`status`, `create_time`, `id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
+
 -- Test-only Stripe references. Order status remains in orders; no payment secrets are persisted.
 -- Start at V20261030.1 so Flyway can apply the recovery schema changes in order.
 CREATE TABLE IF NOT EXISTS `order_stripe_payments` (

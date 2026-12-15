@@ -3,13 +3,13 @@ package org.example.takeout.infrastructure.messaging.consumer;
 import com.rabbitmq.client.Channel;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.message.BaseMessage;
 import org.example.takeout.infrastructure.messaging.message.MessageProcessor;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
 import org.springframework.amqp.core.Message;
-import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 
@@ -22,6 +22,7 @@ public class MessageConsumerHandler {
 
     private final QueueService queueService;
     private final InboxConsumeService inboxConsumeService;
+    private final FailureRecorder failureRecorder;
 
     public <T extends BaseMessage> void handle(
             T message,
@@ -48,11 +49,15 @@ public class MessageConsumerHandler {
                 ack = tryConsume(message, queueId, processor);
                 requeue = !ack;
             }
-        } catch (NonRetryableException e) {
-            requeue = false;
         } catch (Exception e) {
-            log.error("未知异常", e);
-            requeue = true;
+            requeue = !(e instanceof NonRetryableException);
+            log.error("消息消费失败，queue={}, messageId={}", consumerQueue, message.getMessageId(), e);
+            try {
+                failureRecorder.record(message.getMessageId(), consumerQueue, e);
+            } catch (RuntimeException recordFailure) {
+                // 记录失败不能阻止原消息按既定策略被拒绝。
+                log.error("保存消费异常失败，queue={}, messageId={}", consumerQueue, message.getMessageId(), recordFailure);
+            }
         }
 
         if (ack) {
@@ -71,8 +76,6 @@ public class MessageConsumerHandler {
             return inboxConsumeService.consume(message, queueId, processor);
         } catch (DuplicateKeyException e) {
             return true;
-        } catch (CannotAcquireLockException e) {
-            return false;
         }
     }
 }

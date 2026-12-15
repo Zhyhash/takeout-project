@@ -19,11 +19,17 @@ class PhaseOneSchemaTest {
         Flyway flyway = Flyway.configure().dataSource(url, "root", "root").load();
         assertThat(flyway.info().applied()).isEmpty();
         assertThat(flyway.migrate().success).isTrue();
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("20261207.1");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("20261214");
         flyway.validate();
 
         try (var connection = DriverManager.getConnection(url, "root", "root");
              var statement = connection.createStatement()) {
+            try (var rows = statement.executeQuery(
+                    "SELECT queue_name FROM mq_queue WHERE queue_name = 'order.created.queue'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("queue_name")).isEqualTo("order.created.queue");
+                assertThat(rows.next()).isFalse();
+            }
             try (var rows = statement.executeQuery("""
                     SELECT table_name, engine FROM information_schema.tables
                     WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
