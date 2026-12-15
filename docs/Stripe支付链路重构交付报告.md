@@ -2,7 +2,7 @@
 
 日期：2026-11-05。范围：现有 Stripe 测试支付、订单支付资格与取消、退款遗留、相关测试和支付文档。没有 Git commit，没有启用真实支付，没有实现退款。
 
-> **2026-11-06 修订**：报告中的跨实例租约机制已在同日简化。移除 `lease_token`、`lease_until`、`idempotency_expires_at`、`last_error` 四列；占位改由 `claimAttempt` 前推 `next_retry_at` 完成，幂等有效期由 `create_time + 23h` 推导，诊断信息改由日志承载。同时把网关异常拆成「Stripe 明确拒绝」与「结果未知」两类。下文涉及租约的段落已按当前实现改写，迁移细节见 [数据库迁移说明](database-migrations.md)。
+> **2026-11-06 修订**：报告中的跨实例租约机制已在同日简化。移除 `lease_token`、`lease_until`、`idempotency_expires_at`、`last_error` 四列；占位改由 `claimAttempt` 前推 `next_retry_at` 完成，幂等有效期由 `create_time + 23h` 推导，诊断信息改由日志承载。同时把网关异常拆成「Stripe 明确拒绝」与「结果未知」两类。下文涉及租约的段落已按当前实现改写，迁移细节见 [数据库迁移说明](数据库迁移与脚本镜像.md)。
 
 本报告以任务开始时的工作区为审查基准。开始时已有七个 Stripe 相关文件的未提交修改及 `.serena/`；保留这些工作，没有回退或清理。`StripeWebhookController` 的非 2xx 异常保护、Gateway 的测试环境校验和网络超时等既有修改继续保留。
 
@@ -104,13 +104,13 @@ Stripe v1 幂等键达到 24 小时后可能被清除，再使用可能创建新
 
 文档文件：
 
-- `docs/stripe-test-payments.md`：更新支付、恢复、取消、退款与迁移边界。
-- `docs/database-migrations.md`：补充新迁移及历史数据预检说明。
-- `docs/IdempotencyDesign.md`：纠正旧双 UPDATE 与假退款描述。
+- `docs/Stripe测试支付联调.md`：更新支付、恢复、取消、退款与迁移边界。
+- `docs/数据库迁移与脚本镜像.md`：补充新迁移及历史数据预检说明。
+- `docs/幂等与重复请求设计.md`：纠正旧双 UPDATE 与假退款描述。
 - `docs/architecture/01-system-overview.md`：更新系统支付能力和退款限制。
 - `docs/architecture/03-order-lifecycle.md`：更新支付/取消状态图、事务与边界。
 - `docs/architecture/README.md`：更新支付能力范围说明。
-- `docs/project-guide.md`：更新支付流程与已知限制。
+- `docs/项目说明与运行指南.md`：更新支付流程与已知限制。
 - `docs/状态流转表.md`：更新 PAYING 持久化、可信取消及退款限制。
 - `docs/项目面试准备报告.md`、`docs/Java后端实习面试题库.md`：移除把旧模拟退款当作当前能力的说法。
 - 本报告：记录真实实施、验证和未实现边界。带历史日期的既有审查记录保留其历史结论。

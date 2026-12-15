@@ -31,7 +31,7 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-Stripe 的 `0→1` 与支付记录、幂等键共同提交，网络请求在事务外执行；可信 `succeeded` 在结果事务中完成 `1→2`，提交后通知商家。`pay_time` 仅记录成功时间，`payment_started_at` 记录资格取得时间。未完成支付由恢复任务负责，只有远端确认取消且未收款后才允许 `1→4` 并退库。用户及原超时任务只取消状态 0。Stripe 退款尚未实现，商家拒单不得取消已付 Stripe 订单。关闭 Stripe 时旧模拟支付直接 `0→2`，无 Stripe 记录的模拟订单仍可拒单退库。实现与异常边界见 [支付重构报告](../stripe-payment-refactor-report.md)。
+Stripe 的 `0→1` 与支付记录、幂等键共同提交，网络请求在事务外执行；可信 `succeeded` 在结果事务中完成 `1→2`，提交后通知商家。`pay_time` 仅记录成功时间，`payment_started_at` 记录资格取得时间。未完成支付由恢复任务负责，只有远端确认取消且未收款后才允许 `1→4` 并退库。用户及原超时任务只取消状态 0。Stripe 退款尚未实现，商家拒单不得取消已付 Stripe 订单。关闭 Stripe 时旧模拟支付直接 `0→2`，无 Stripe 记录的模拟订单仍可拒单退库。实现与异常边界见 [支付重构报告](../Stripe支付链路重构交付报告.md)。
 
 配送任务是另一张表，状态分别为待抢 `0`、配送中 `1`、完成 `2`，不能与订单状态码混用。出餐才创建任务，抢单即开始配送；没有单独的取餐状态。
 
@@ -140,6 +140,6 @@ Stripe 测试支付、验签回调、查询恢复和安全取消已接入；真�
 | 配送任务创建、抢单与送达 | [DeliveryTaskService.createWaitingTask / assertWaitingDeliveryTask / claimTask / completeDelivery](../../src/main/java/org/example/takeout/DeliveryTask/Service/DeliveryTaskService.java)、[RiderService.requireActiveRiderId](../../src/main/java/org/example/takeout/Rider/Service/RiderService.java)、[DeliveryTaskController](../../src/main/java/org/example/takeout/DeliveryTask/Controller/DeliveryTaskController.java) |
 | 超时扫描与退库 | [OrderTimeoutTask.cancelTimeoutOrders](../../src/main/java/org/example/takeout/Order/Config/OrderTimeoutTask.java)、[OrderItemService.increaseStocksOrderedByProductId](../../src/main/java/org/example/takeout/Order/Service/OrderItemService.java)、[ProductMapper.increaseStock](../../src/main/java/org/example/takeout/Product/Mapper/ProductMapper.java) |
 | 商家通知与展示 | [MerchantSseService.notifyNewOrder](../../src/main/java/org/example/takeout/Merchant/Service/MerchantSseService.java)、[MerchantOrderViewService](../../src/main/java/org/example/takeout/Merchant/Service/MerchantOrderViewService.java)、[OrderService.findMerchantUnseenOrders / markMerchantOrdersSeen](../../src/main/java/org/example/takeout/Order/Service/OrderService.java) |
-| 配送唯一约束与奖励 | [初始 schema 的 delivery_task 定义](../../src/main/resources/db/migration/B20261008__initial_schema.sql)、[DeliveryFeeCalculator](../../src/main/java/org/example/takeout/DeliveryTask/Domain/DeliveryFeeCalculator.java)（当前固定 `5.00`） |
+| 配送唯一约束与奖励 | [初始 schema 的 delivery_task 定义](../../src/main/resources/db/migration/B20261008__initial_schema.sql)、[DeliveryFeeCalculator.calculateDeliveryReward](../../src/main/java/org/example/takeout/Order/Domain/DeliveryFeeCalculator.java)（不超过 3 公里为 5 元，超出部分每公里加 1.50 元，不足 1 公里按 1 公里计，超过 30 公里拒绝下单） |
 
 按当前源码核对，未连接数据库或 Redis，也未运行测试。可对照 [MysqlFulfillmentRetryIntegrationTest](../../src/test/java/org/example/takeout/integration/MysqlFulfillmentRetryIntegrationTest.java)、[OrderPaymentNotificationTransactionTest](../../src/test/java/org/example/takeout/Order/Service/OrderPaymentNotificationTransactionTest.java) 与 [OrderTimeoutCancellationTest](../../src/test/java/org/example/takeout/Order/Service/OrderTimeoutCancellationTest.java) 继续验证并发与回滚边界。

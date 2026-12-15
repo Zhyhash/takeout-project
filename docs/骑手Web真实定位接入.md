@@ -4,7 +4,7 @@
 
 ## 入口与文件
 
-按[运行指南](project-guide.md#6-启动方式)启动后打开 `http://localhost:8080/rider-web/index.html`。页面与 API 共用 Spring Boot 的来源和 context path，无需独立前端服务或 CORS 配置。静态页及五个依赖文件仅对 GET/HEAD 公开，骑手 API 继续执行原 JWT 和账号有效性检查。
+按[运行指南](项目说明与运行指南.md#6-启动方式)启动后打开 `http://localhost:8080/rider-web/index.html`。页面与 API 共用 Spring Boot 的来源和 context path，无需独立前端服务或 CORS 配置。静态页及五个依赖文件仅对 GET/HEAD 公开，骑手 API 继续执行原 JWT 和账号有效性检查。
 
 | 文件 | 职责 |
 | --- | --- |

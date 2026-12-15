@@ -98,7 +98,7 @@ $env:STRIPE_WEBHOOK_SECRET = [System.Net.NetworkCredential]::new('', $webhook).P
 
 Stripe 全额退款已接入商家拒单和商家接单超时取消。部分退款、退款失败后的自动重试、人工处理界面和完整账单对账尚未实现。退款失败原因会落库并由巡检任务汇总告警；若 Stripe 将已记录为 succeeded 的退款更新为 failed，Webhook 会按当前 Stripe 快照回写，退款记录进入 REVIEW，订单退回 REFUNDING。Stripe 关闭时，商家拒单入口明确拒绝操作，不会回退到本地模拟退款。支付和退款 Webhook 回执均与对应业务状态在同一事务提交；支付确认失败会返回非 2xx，事件不会被成功去重。商家 SSE 仅在首次订单确认提交后触发。
 
-新增迁移 `V20261105__stripe_payment_recovery.sql` 建立恢复字段，`V20261106_1__drop_stripe_recovery_lease_columns.sql` 随后移除租约、幂等过期时间与诊断列。恢复参数、人工处理边界见 [支付重构交付报告](stripe-payment-refactor-report.md)。新迁移也保护旧版 `WAIT_PAY` 支付记录；发现没有支付记录的孤立 `PAYING` 会在修改结构前阻断迁移，需要先核实历史记录。
+新增迁移 `V20261105__stripe_payment_recovery.sql` 建立恢复字段，`V20261106_1__drop_stripe_recovery_lease_columns.sql` 随后移除租约、幂等过期时间与诊断列。恢复参数、人工处理边界见 [支付重构交付报告](Stripe支付链路重构交付报告.md)。新迁移也保护旧版 `WAIT_PAY` 支付记录；发现没有支付记录的孤立 `PAYING` 会在修改结构前阻断迁移，需要先核实历史记录。
 
 每笔订单仅持久化关联一个 PaymentIntent，网络失败和银行卡拒付重试复用这个对象。如果你在控制台把它取消，当前接口不会自动创建第二个 PaymentIntent。
 
@@ -143,6 +143,6 @@ mvn -o '-Dtest=Stripe*Test,OrderPaymentNotificationTransactionTest,OrderTimeoutT
 - `src/main/resources/static/stripe-test.html`、`scripts/stripe-local.cmd`：最小支付操作页面和已保存命令的 CLI 菜单。
 - `deploy/stripe-demo-user-order.sql`、`deploy/stripe-payment-verification.sql`：本次一次性测试订单数据准备和只读验收查询。
 - `src/test/java/org/example/takeout/Payment/`、订单支付/超时相关测试及 `integration/FlywayMigrationIntegrationTest.java`：离线测试和迁移用例。
-- `docs/stripe-test-payments.md`、`docs/README.md`：配置、运行、结果与范围记录。
+- `docs/Stripe测试支付联调.md`、`docs/项目文档索引.md`：配置、运行、结果与范围记录。
 
 该页面不是生产 checkout。Stripe Dashboard 的测试资料只用于模拟支付，不会移动真实资金；不要填入真实银行卡信息。
