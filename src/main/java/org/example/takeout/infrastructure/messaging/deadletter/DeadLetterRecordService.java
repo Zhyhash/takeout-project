@@ -1,21 +1,33 @@
 package org.example.takeout.infrastructure.messaging.deadletter;
 
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureMapper;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class DeadLetterRecordService {
 
-    private final DeadLetterRecordMapper deadLetterRecordMapper;
+    static final String REPLAY_ATTEMPT_HEADER = "replay-attempt";
 
-    public DeadLetterRecordService(DeadLetterRecordMapper deadLetterRecordMapper) {
-        this.deadLetterRecordMapper = deadLetterRecordMapper;
-    }
+    private final DeadLetterRecordMapper deadLetterRecordMapper;
+    private final MessageFailureMapper messageFailureMapper;
+    private final RabbitTemplate rabbitTemplate;
 
     @Transactional(rollbackFor = Exception.class)
     public void saveIfAbsent(DeadLetterRecord record) {
@@ -43,6 +55,68 @@ public class DeadLetterRecordService {
                         "相同消息标识对应不同 Payload"
                 );
             }
+
+
+            // 为了处理重放后再次消费失败的情况，额外设计的状态转换。
+            // 只有本轮重放重新进入 DLQ 才能安排下一次，重复投递的旧死信不能重置进度。
+            Integer attempt = record.getRetryCount();
+            if (attempt == null || !attempt.equals(existing.getRetryCount()) || !"REPLAYING".equals(existing.getStatus())) {
+                return;
+            }
+            String reason = messageFailureMapper.
+                    selectFailureReason(record.getSourceQueue(),
+                            record.getMessageId());
+            deadLetterRecordMapper.rescheduleReplay(existing.getId(), attempt,
+                    ReplayPolicy.nextDelaySeconds(reason, attempt));
+        }
+    }
+
+    // 单条认领和发布确认在同一事务内，确认前进程中断会回滚认领。重复投递由 Inbox 去重。
+    @Transactional(rollbackFor = Exception.class)
+    public void replay(DeadLetterRecord record, ReplayPolicy policy) {
+        if (deadLetterRecordMapper.claimReplay(record.getId(), record.getRetryCount()) == 0) {
+            return;
+        }
+
+        int attempt = record.getRetryCount() + 1;
+        try {
+            publishToSourceQueue(record, attempt);
+            return;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("等待重放确认被中断，queue={}, messageId={}", record.getSourceQueue(), record.getMessageId(), e);
+        } catch (ExecutionException | TimeoutException | RuntimeException e) {
+            log.warn("死信重放发布失败，queue={}, messageId={}", record.getSourceQueue(), record.getMessageId(), e);
+        }
+        deadLetterRecordMapper.rescheduleReplay(record.getId(), attempt, policy.delaySeconds(attempt));
+    }
+
+    //重新投递消息
+    private void publishToSourceQueue(DeadLetterRecord record, int attempt)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        MessageProperties properties = new MessageProperties();
+        properties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+        properties.setContentEncoding(StandardCharsets.UTF_8.name());
+        properties.setMessageId(record.getMessageId());
+        properties.setHeader(REPLAY_ATTEMPT_HEADER, attempt);
+
+        // 默认交换机按队列名直投，避免原交换机把消息再次分发给其他队列。
+        CorrelationData correlation = new CorrelationData();
+        rabbitTemplate.send("", record.getSourceQueue(), new Message(record.getPayload(), properties), correlation);
+        CorrelationData.Confirm confirm = correlation.getFuture().get(10, TimeUnit.SECONDS);
+        if (!confirm.ack()) {
+            throw new IllegalStateException("重放收到 NACK，原因为 " + confirm.reason());
+        }
+        if (correlation.getReturned() != null) {
+            throw new IllegalStateException("重放消息被退回，原因为 " + Objects.requireNonNull(correlation.getReturned()).getReplyText());
+        }
+    }
+    
+
+    @Transactional(rollbackFor = Exception.class)
+    public void delete(String sourceQueue, String messageId) {
+        if (deadLetterRecordMapper.updateStatusToFinish(sourceQueue, messageId) == 1) {
+            messageFailureMapper.deleteFailure(sourceQueue, messageId);
         }
     }
 }

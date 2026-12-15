@@ -2,6 +2,7 @@ package org.example.takeout.infrastructure.messaging.consumer.failure;
 
 import org.example.takeout.Common.Exception.BusinessException;
 import org.example.takeout.Common.Result.ResultCodeEnum;
+import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.junit.jupiter.api.Test;
 
 import static org.mockito.Mockito.mock;
@@ -20,6 +21,15 @@ class FailureRecorderTest {
 
         verify(mapper).saveLatestFailure("event-1", "order.created.queue",
                 BusinessException.class.getName(), "INVALID_PARAMETER", "订单 ID 不合法");
+    }
+
+    @Test
+    void nonRetryableFailureDoesNotFallBackToUnknownEvenWhenItsCauseIsTransient() {
+        var failure = new NonRetryableException("invalid", new java.sql.SQLTimeoutException());
+        recorder.record("event-4", "order.created.queue", failure);
+
+        verify(mapper).saveLatestFailure("event-4", "order.created.queue",
+                NonRetryableException.class.getName(), "INVALID_MESSAGE", "invalid");
     }
 
     @Test

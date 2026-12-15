@@ -1,26 +1,24 @@
 # RabbitMQ 失败消息分类与恢复架构决策
 
-2026-12-14 · 已采纳 · 适用于订单创建事件的消费失败处理
+2026-12-15 · 已采纳 · 适用于订单创建事件的消费失败处理
 
-**当前选择统一死信队列（DLQ）+ 后置判断。** 业务消费者决定消息是否还能在原队列重试。拒绝且不重入或达到投递上限的消息由 RabbitMQ 转入 `order.dead.queue`。进入恢复阶段后，由 DLQ 处理端判断消息当前能否继续执行，重试决策不额外依赖消息的 `failureReason`。
+**当前选择统一死信队列（DLQ）+ 后置判断。** 业务消费者决定消息是否还能在原队列重试。拒绝且不重入或达到投递上限的消息由 RabbitMQ 转入 `order.dead.queue`。收集器保存死信并 ACK，恢复任务按最新失败分类和到期时间筛选可重放的记录。
 
 选择这一方案，是为了沿用现有的死信路由，让业务消费者专注于本次消费结果，暂时无需承担向多个恢复队列可靠转发消息的职责。代价是后置分类时，原始异常上下文可能已经缺失。
 
 ## 一、DLQ 处理端如何判断消息能否继续执行
 
-这里的“DLQ 判断”由消费死信的应用负责，RabbitMQ 负责按配置转发消息。当前方案只需要回答两个问题。**这条消息现在还有必要执行吗？如果有，当前条件允许安全重放吗？**
+[RecoveryScheduler](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/Scheduler/RecoveryScheduler.java) 每轮结束 10 秒后再次扫描。每个白名单最多取 100 条到期的 `PENDING` 记录，按来源队列和消息 ID 关联 `mq_message_failure`。缺少记录时按 `UNKNOWN` 处理。具体分类见 [ReplayPolicy](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/ReplayPolicy.java)。
 
-`failureReason` 描述上一次执行为什么失败。失败后，业务可能已经完成，缺失的配置也可能已补齐。即使知道当时的失败原因，也无法单凭它决定现在能否重放。因此，当前方案不要求消息携带 `failureReason`，也不按原因维护一份额外的重试白名单或黑名单。
+| 重放策略 | 失败分类 | 依次等待 |
+| --- | --- | --- |
+| 快速 | `DATABASE_TIMEOUT`，包括锁竞争 | 10、20、40、60 秒，之后每次 60 秒 |
+| 慢速 | `DATABASE_UNAVAILABLE`、`REDIS_UNAVAILABLE`、`REDIS_OPERATION_ERROR`、`EXTERNAL_SERVICE_UNAVAILABLE`、`FILE_STORAGE_ERROR`、`UNKNOWN` | 1、2、4、8、10 分钟，之后每次 10 分钟 |
+| 留待排查 | 其他分类、`NonRetryableException`，包括历史上被归为 `UNKNOWN` 的该异常 | 不自动重放 |
 
-以订单创建事件为例，以下情形说明判断依据，具体检查尚未实现。
+首次等待从死信收集时间开始。任务按状态和重试次数认领，使用默认交换机将原始消息体和消息 ID 发到原队列。每条消息单独开启事务，等待发布确认最多 10 秒。收到 ACK 且未被退回后，记录保持 `REPLAYING`。发布失败会回到 `PENDING`，下次尝试时间写入数据库。确认丢失或事务提交失败可能造成重复投递，消费端依靠 Inbox 去重。
 
-| 恢复时观察到的情况 | 处理选择 |
-| --- | --- |
-| 原先缺失的队列映射已经补齐，业务仍需处理，且能保证幂等 | 允许重放，无需再检查上次的失败原因 |
-| 目标业务操作已通过其他途径完成 | 无需重放，即使上次只是临时故障 |
-| 消息体无法解析，或无法确认重复执行是否安全 | 暂不重放，保留消息供排查 |
-
-**实现进度。** 消费端已通过 [FailureRecorder](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/FailureRecorder.java) 将最近一次异常和规范化分类写入 `mq_message_failure`。`failure_reason` 仅供排查，不参与重试或重放决策。死信收集器读取 RabbitMQ 的 `x-first-death-reason`，用于在 `x-death` 中匹配首次死信事件并提取原始路由键。当前已实现死信收集和去重保存，尚未实现上述自动判断与重放。
+清理任务每轮结束 60 秒后再次扫描。通过 `mq_queue` 将来源队列名映射为队列 ID，按队列 ID 和消息 ID 匹配已提交的 Inbox 记录。匹配成功后，同一事务内把 `REPLAYING` 改为 `REPLAYED` 并删除对应失败记录。单条清理失败会回滚，下轮继续尝试。
 
 ## 二、扩展方向：一次故障只分类一次
 
@@ -66,7 +64,7 @@ flowchart TD
 | --- | --- | --- |
 | 判断时机 | 原始异常仍在业务消费端时 | 消息进入统一 DLQ 后 |
 | 转发职责 | 应用选择目标并可靠转发 | RabbitMQ 按既有死信交换机和路由键转发 |
-| 判断依据 | 业务异常、错误码及具体依赖 | 消息内容、当前业务状态与执行条件 |
+| 判断依据 | 业务异常、错误码及具体依赖 | 死信状态、最近失败分类、重放到期时间 |
 | 恢复调度 | 可按队列独立启停、退避和限速 | 若不保留分类结果或进一步分流，恢复时可能反复筛选混合消息 |
 | 主要成本 | 维护多条通道，处理发布确认、原消息 ACK 和重复投递 | 恢复时需核实业务状态，难以仅靠死信元数据按故障定向恢复 |
 
@@ -79,7 +77,7 @@ flowchart TD
 - [业务消费处理器](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/MessageConsumerHandler.java) 决定 ACK、拒绝并重入或拒绝且不重入。[订单队列配置](../src/main/java/org/example/takeout/Order/messaging/config/OrderRabbitMQConfig.java) 将死信经 `dead.exchange` 按 `order.dead` 路由到 `order.dead.queue`。“统一”指订单创建链路中各类失败共用入口。
 - [收集器](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterCollector.java) 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。[死信监听器](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterListener.java) 在[死信表](../src/main/resources/db/migration/V20261213__create_mq_dead_letter.sql)保存方法正常返回后才 ACK。这个 ACK 只确认收集完成，不能据此认定业务执行成功或消息可以重放。
 
-重放前还需区分**同一轮死信的重复投递**与**重放后发生的新故障**。当前[保存逻辑](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterRecordService.java)按原始队列和消息 ID 去重。若重放后同一消息再次失败且消息体未变，保存方法会保留已有记录。仅凭已有记录无法判断是否需要重新分类。
+[保存逻辑](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterRecordService.java)按原始队列和消息 ID 去重，并核对消息体。重放消息再次进入 DLQ 时，只有 `replay-attempt` 消息头与当前 `REPLAYING` 记录的重试次数一致，才能将记录改回 `PENDING`，按最新分类安排下一次重放。
 
 后续可根据两类信号评估是否调整方案。
 

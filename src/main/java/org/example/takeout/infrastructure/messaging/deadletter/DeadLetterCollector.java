@@ -46,6 +46,9 @@ public class DeadLetterCollector {
         DeadLetterRecord record = new DeadLetterRecord();
 
         record.setMessageId(properties.getMessageId());
+        if (headers.get(DeadLetterRecordService.REPLAY_ATTEMPT_HEADER) instanceof Integer attempt && attempt > 0) {
+            record.setRetryCount(attempt);
+        }
 
         record.setPayload(message.getBody());
 

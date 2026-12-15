@@ -1,6 +1,7 @@
 package org.example.takeout.infrastructure.messaging.consumer.failure;
 
 import org.example.takeout.Common.Exception.*;
+import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -28,6 +29,10 @@ public class MessageFailureClassifier {
         }
 
         // 2. 自定义异常
+        if (throwable instanceof NonRetryableException) {
+            return FailureReason.INVALID_MESSAGE;
+        }
+
         if (throwable instanceof CartItemInvalidException) {
             return FailureReason.BUSINESS_ERROR;
         }

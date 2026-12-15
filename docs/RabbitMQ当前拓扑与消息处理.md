@@ -25,7 +25,7 @@ flowchart LR
 
 业务队列配置了 `x-delayed-retry-type=failed`、重试延迟下限 10 秒、上限 60 秒和 `x-delivery-limit=3`。达到投递上限后，消息按死信交换机和 routing key 转入 `order.dead.queue`。
 
-`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`，方法正常返回后 ACK。当前尚未实现消息可执行性的自动判断与重放，也未使用业务 `failureReason` 决定重试。
+`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`，方法正常返回后 ACK。`RecoveryScheduler` 按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)重放到原队列，匹配到该队列的 Inbox 记录后清理失败信息。
 
 ## 生产与消费
 
@@ -47,7 +47,7 @@ flowchart LR
 
 `mq_inbox` 以队列 ID 和 message ID 唯一约束记录已消费消息。清理任务每 5 分钟最多删除 1000 条超过 7 天的记录，因而 Inbox 去重记录不会永久保留。
 
-`mq_message_failure` 按来源队列名和业务消息 ID 保存最近一次消费异常。[FailureRecorder](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/FailureRecorder.java) 使用独立事务保存异常类型、[失败分类](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/MessageFailureClassifier.java)、异常摘要和时间。记录失败会写日志，原消息仍按既定策略拒绝。Inbox 重复投递按成功处理，不写失败记录。后续消费成功也会保留上次异常，因此不能用这张表判断哪些消息仍待恢复。
+`mq_message_failure` 按来源队列名和业务消息 ID 保存最近一次消费异常。[FailureRecorder](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/FailureRecorder.java) 使用独立事务保存异常类型、[失败分类](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/MessageFailureClassifier.java)、异常摘要和时间。记录失败会写日志，原消息仍按既定策略拒绝。Inbox 重复投递按成功处理，不写失败记录。原队列重试成功后仍可能保留上次异常，恢复任务只处理已入死信表的记录。
 
 ## 连接与源码入口
 

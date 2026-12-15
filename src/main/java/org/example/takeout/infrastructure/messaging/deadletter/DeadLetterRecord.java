@@ -41,6 +41,9 @@ public class DeadLetterRecord {
     /** 处理状态：PENDING / REPLAYING / REPLAYED / DISCARDED */
     private String status;
 
+    private Integer retryCount;
+    private LocalDateTime nextRetryTime;
+
     /** 收集时间 */
     private LocalDateTime createTime;
 }
