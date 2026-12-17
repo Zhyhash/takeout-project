@@ -403,15 +403,15 @@ class MysqlApiIntegrationTest {
                 "select count(*) from cart where user_id = ?",
                 Integer.class,
                 seed.userId());
-        Integer eventCount = jdbcTemplate.queryForObject(
-                "select count(*) from mq_outbox where message_id = ? and message_type = 'order.created' and is_finish = false",
+        Integer outboxCount = jdbcTemplate.queryForObject(
+                "select count(*) from mq_outbox where message_id = ?",
                 Integer.class,
                 "order.created:" + seed.orderId());
 
         assertThat(orderCount).isEqualTo(1);
         assertThat(itemCount).isEqualTo(1);
         assertThat(cartCount).isZero();
-        assertThat(eventCount).isEqualTo(1);
+        assertThat(outboxCount).isZero();
         assertThat(CartHeaderTestFixture.merchantId(jdbcTemplate, seed.userId())).isNull();
     }
 

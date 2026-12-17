@@ -12,7 +12,6 @@ import org.example.takeout.Common.Exception.BusinessException;
 import org.example.takeout.Common.Result.ResultCodeEnum;
 import org.example.takeout.Common.Utils.Context.UserContextHolder;
 import org.example.takeout.Common.Utils.GeoDistanceUtils;
-import org.example.takeout.Merchant.Service.MerchantSseService;
 import org.example.takeout.Order.Assembler.OrderVOAssembler;
 import org.example.takeout.Order.DTO.CreateOrderDTO;
 import org.example.takeout.Order.Domain.DeliveryFeeCalculator;
@@ -28,14 +27,14 @@ import org.example.takeout.Order.Support.OrderRequestFingerprint;
 import org.example.takeout.Order.VO.CreateOrderVO;
 import org.example.takeout.Order.VO.OrderDetailVO;
 import org.example.takeout.Order.VO.OrderVO;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
+import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.example.takeout.Product.Entity.Product;
 import org.example.takeout.Settlement.Service.SettlementService;
 import org.jspecify.annotations.NonNull;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -50,6 +49,7 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class OrderService {
+    private final OrderEventProducer orderEventProducer;
     @Value("${payment.stripe.enabled:false}")
     private boolean stripePaymentsEnabled;
     private final OrderTransactionExecutor orderTransactionExecutor;
@@ -61,7 +61,6 @@ public class OrderService {
     private final CartCheckoutService CartCheckoutService;
     private final OrderRequestFingerprint orderRequestFingerprint;
     private final BigDecimal MAX_ORDER_AMOUNT= BigDecimal.valueOf(1_000_000);
-    private final MerchantSseService merchantSseService;
     private final DeliveryFeeCalculator deliveryFeeCalculator;
     private final SettlementService settlementService;
 
@@ -318,7 +317,10 @@ public class OrderService {
                 LocalDateTime.now().minusMinutes(30)) != 1) {
             throw new BusinessException(ResultCodeEnum.BUSINESS_ERROR, "订单不存在或当前状态不可支付");
         }
-        notifyMerchantAfterPaymentCommit(orderId);
+
+        Order order = orderMapper.selectById(orderId);
+        OrderPaidMessage event = new OrderPaidMessage("order.paid:" + orderId, orderId, order.getUserId(), order.getMerchantId(),order.getPayTime());
+        orderEventProducer.enqueueOrderPaid(event);
     }
 
     /** Acquires payment eligibility; the caller persists the payment record in the same transaction. */
@@ -347,7 +349,17 @@ public class OrderService {
             return order != null && Objects.equals(userId, order.getUserId())
                     && Set.of(2, 3, 5, 6, 7, 8).contains(order.getStatus());
         }
-        notifyMerchantAfterPaymentCommit(orderId);
+        Order order = orderMapper.selectById(orderId);
+
+        OrderPaidMessage event = new OrderPaidMessage(
+                "order.paid:" + orderId,
+                orderId,
+                order.getUserId(),
+                order.getMerchantId(),
+                order.getPayTime()
+        );
+
+        orderEventProducer.enqueueOrderPaid(event);
         return true;
     }
 
@@ -370,15 +382,7 @@ public class OrderService {
         return true;
     }
 
-    private void notifyMerchantAfterPaymentCommit(Long orderId) {
-        Long merchantId = orderMapper.selectMerchantIdByOrderId(orderId);
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                merchantSseService.notifyNewOrder( merchantId );
-            }
-        });
-    }
+
 
     //NOTE:用户点击确认查收
     public void checkedOrder(Long orderId){

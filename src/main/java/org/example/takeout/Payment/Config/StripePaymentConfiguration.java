@@ -2,7 +2,6 @@ package org.example.takeout.Payment.Config;
 
 import com.stripe.StripeClient;
 import org.example.takeout.Payment.Gateway.*;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -12,17 +11,6 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 @Configuration
 @EnableConfigurationProperties({StripePaymentProperties.class, StripeRefundRetryPolicy.class})
 public class StripePaymentConfiguration {
-    // Defining the dedicated scheduler makes Boot back off its default scheduler, so retain that default explicitly.
-    @Bean(name = "taskScheduler")
-    @ConditionalOnMissingBean(name = "taskScheduler")
-    @ConditionalOnProperty(prefix = "payment.stripe", name = "enabled", havingValue = "true")
-    public ThreadPoolTaskScheduler taskScheduler() {
-        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(1);
-        scheduler.setThreadNamePrefix("scheduling-");
-        return scheduler;
-    }
-
     /** Remote payment retries must not occupy the default scheduler used by order timeout cancellation. */
     @Bean
     @ConditionalOnProperty(prefix = "payment.stripe", name = "enabled", havingValue = "true")

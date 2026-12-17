@@ -13,9 +13,9 @@ import org.example.takeout.infrastructure.messaging.deadletter.DeadLetterRecordM
 import org.example.takeout.infrastructure.messaging.deadletter.ReplayPolicy;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxMapper;
-import org.example.takeout.infrastructure.messaging.productor.MessageProducer;
 import org.example.takeout.infrastructure.messaging.outbox.Outbox;
 import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
+import org.example.takeout.infrastructure.messaging.productor.MessageProducer;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.Test;
@@ -23,20 +23,20 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.amqp.core.MessagePostProcessor;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.support.EncodedResource;
-import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
-import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.amqp.core.MessagePostProcessor;
-import org.springframework.amqp.rabbit.connection.CorrelationData;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -55,10 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.*;
 
 /**
  * Opt-in MySQL tests of the SQL migrations, independent of application startup.
@@ -209,6 +206,31 @@ class FlywayMigrationIntegrationTest {
             assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
             assertThat(database.rows("SELECT id, queue_name FROM mq_queue"))
                     .containsExactly(row("42", "order.created.queue"));
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+        }
+    }
+
+    @Test
+    void orderPaidQueueRegistrationMigrationSeedsQueueAndPreservesExistingId() throws Exception {
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261215", true, "1").migrate();
+            assertThat(database.rows("SELECT queue_name FROM mq_queue WHERE queue_name = 'order.paid.queue'")).isEmpty();
+
+            Flyway migration = database.flyway("20261216", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("SELECT queue_name FROM mq_queue WHERE queue_name = 'order.paid.queue'"))
+                    .containsExactly(row("order.paid.queue"));
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+        }
+
+        try (TestDatabase database = TestDatabase.create()) {
+            database.flyway("20261215", true, "1").migrate();
+            database.execute("INSERT INTO mq_queue (id, queue_name) VALUES (73, 'order.paid.queue')");
+
+            Flyway migration = database.flyway("20261216", false, "1");
+            assertThat(migration.migrate().migrationsExecuted).isEqualTo(1);
+            assertThat(database.rows("SELECT id, queue_name FROM mq_queue WHERE queue_name = 'order.paid.queue'"))
+                    .containsExactly(row("73", "order.paid.queue"));
             assertThat(migration.migrate().migrationsExecuted).isZero();
         }
     }

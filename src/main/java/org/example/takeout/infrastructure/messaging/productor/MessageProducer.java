@@ -3,6 +3,7 @@ package org.example.takeout.infrastructure.messaging.productor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
 import org.example.takeout.infrastructure.messaging.message.BaseMessage;
 import org.example.takeout.infrastructure.messaging.outbox.Outbox;
 import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
@@ -40,7 +41,8 @@ public class MessageProducer {
     private final TransactionTemplate outboxTransaction;
     private final TransactionTemplate publishStateTransaction;
     private final Map<String, Class<? extends BaseMessage>> messageTypes = Map.of(
-            OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE, OrderMessage.class
+            OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE, OrderMessage.class,
+            OrderRabbitMQConfig.ORDER_PAID_MESSAGE_TYPE, OrderPaidMessage.class
     );
 
     public MessageProducer(RabbitTemplate rabbitTemplate, ObjectMapper objectMapper, OutboxMapper outboxMapper,
@@ -90,6 +92,7 @@ public class MessageProducer {
         Assert.isTrue(payloadTypeFor(messageType).isInstance(message), "Message does not match its registered type");
     }
 
+    //插入outbox等待事务定时执行发送message
     private Outbox persistOutbox(Outbox candidate) {
         return outboxTransaction.execute(status -> {
             Outbox existing = outboxMapper.insertOrSelect(candidate);

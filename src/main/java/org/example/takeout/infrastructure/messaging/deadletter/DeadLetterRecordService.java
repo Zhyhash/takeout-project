@@ -111,7 +111,7 @@ public class DeadLetterRecordService {
             throw new IllegalStateException("重放消息被退回，原因为 " + Objects.requireNonNull(correlation.getReturned()).getReplyText());
         }
     }
-    
+
 
     @Transactional(rollbackFor = Exception.class)
     public void delete(String sourceQueue, String messageId) {

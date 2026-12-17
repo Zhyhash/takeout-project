@@ -2,6 +2,7 @@ package org.example.takeout.infrastructure.messaging.productor;
 
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
 import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.example.takeout.infrastructure.messaging.outbox.Outbox;
 import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
@@ -25,17 +26,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.lenient;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
 class MessageProducerTest {
@@ -126,6 +118,34 @@ class MessageProducerTest {
         verifyNoInteractions(rabbitTemplate);
         verify(outboxMapper, never()).claimForPublish(anyLong(), anyBoolean());
         verify(outboxMapper, never()).updateToFinish(anyLong());
+    }
+
+    @Test
+    void orderPaidEnqueuePersistsTypedPaidMessageWithoutSending() throws Exception {
+        JsonMapper objectMapper = JsonMapper.builder().build();
+        MessageProducer messageProducer = messageProducer(objectMapper);
+        OrderEventProducer orderEventProducer = new OrderEventProducer(messageProducer);
+        OrderPaidMessage message = new OrderPaidMessage("order.paid:42", 42L, 101L, 201L,
+                java.time.LocalDateTime.of(2026, 12, 16, 12, 0));
+        when(outboxMapper.insertOrSelect(any(Outbox.class))).thenAnswer(invocation -> {
+            Outbox outbox = invocation.getArgument(0);
+            outbox.setId(43L);
+            return outbox;
+        });
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+
+        orderEventProducer.enqueueOrderPaid(message);
+
+        ArgumentCaptor<Outbox> outboxCaptor = ArgumentCaptor.forClass(Outbox.class);
+        verify(outboxMapper).insertOrSelect(outboxCaptor.capture());
+        Outbox outbox = outboxCaptor.getValue();
+        assertThat(outbox.getMessageType()).isEqualTo(OrderRabbitMQConfig.ORDER_PAID_MESSAGE_TYPE);
+        assertThat(outbox.getExchange()).isEqualTo(OrderRabbitMQConfig.ORDER_EXCHANGE);
+        assertThat(outbox.getRoutingKey()).isEqualTo(OrderRabbitMQConfig.ORDER_PAID_ROUTING_KEY);
+        assertThat(objectMapper.readValue(outbox.getPayload(), OrderPaidMessage.class)).isEqualTo(message);
+        assertThat(TransactionSynchronizationManager.getSynchronizations()).isEmpty();
+        verifyNoInteractions(rabbitTemplate);
     }
 
     @Test

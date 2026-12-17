@@ -21,7 +21,7 @@ public class RecoveryScheduler {
     private final DeadLetterRecordService deadLetterRecordService;
     private final DeadLetterRecordMapper deadLetterRecordMapper;
 
-    @Scheduled(fixedDelay = 10_000)
+    @Scheduled(fixedDelay = 10_000,scheduler = "mqTaskScheduler")
     public void replayPendingDeadLetters() {
         for (ReplayPolicy policy : ReplayPolicy.values()) {
             List<DeadLetterRecord> pending = deadLetterRecordMapper.selectDueReplays(
@@ -40,7 +40,7 @@ public class RecoveryScheduler {
         }
     }
 
-    @Scheduled(fixedDelay = 60_000)
+    @Scheduled(fixedDelay = 60_000,scheduler = "mqTaskScheduler")
     public void clearConsumedReplays() {
         long afterId = 0;
         List<DeadLetterRecord> consumed;

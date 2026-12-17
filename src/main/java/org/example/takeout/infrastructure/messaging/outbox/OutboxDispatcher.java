@@ -19,6 +19,7 @@ public class OutboxDispatcher {
     private final MessageProducer messageProducer;
 
     @Scheduled(
+            scheduler = "mqTaskScheduler",
             fixedDelayString = "${outbox.dispatch.interval-ms:5000}",
             initialDelayString = "${outbox.dispatch.interval-ms:5000}"
     )

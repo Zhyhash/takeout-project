@@ -1,7 +1,8 @@
 package org.example.takeout.Payment.Service;
 
 import org.example.takeout.Common.Utils.Context.UserContextHolder;
-import org.example.takeout.Merchant.Service.MerchantSseService;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
+import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.example.takeout.Order.Enums.OrderStatusEnum;
 import org.example.takeout.Order.Service.OrderCommandService;
 import org.example.takeout.Payment.Config.StripePaymentRecoveryTask;
@@ -61,7 +62,7 @@ class PhaseOnePaymentMysqlTest {
     @Autowired private StripeWebhookGateway verifier;
     @Autowired private StripeWebhookService webhook;
     @Autowired private StripePaymentRecoveryTask recovery;
-    @Autowired private MerchantSseService notifications;
+    @Autowired private OrderEventProducer orderEventProducer;
     @Autowired private OrderCommandService orderCommands;
     @Autowired private StripeRefundGateway refunds;
     @Autowired private PlatformTransactionManager txManager;
@@ -75,7 +76,7 @@ class PhaseOnePaymentMysqlTest {
 
     @BeforeEach
     void insertWaitingOrder() {
-        reset(gateway, verifier, notifications, refunds);
+        reset(gateway, verifier, orderEventProducer, refunds);
         UserContextHolder.setUserId(USER);
         String token = UUID.randomUUID().toString().replace("-", "");
         jdbc.update("""
@@ -127,7 +128,7 @@ class PhaseOnePaymentMysqlTest {
             assertEquals("PENDING", pending.getReconciliationState());
             assertEquals(OrderStatusEnum.PAYING.getCode(), orderStatus());
             assertNull(jdbc.queryForObject("SELECT pay_time FROM orders WHERE id=?", String.class, orderId));
-            verifyNoInteractions(notifications);
+            verifyNoInteractions(orderEventProducer);
             System.out.printf("LAB bind rollback mysql=%d remoteObjects=%d order=PAYING localIntent=null%n",
                     sql.getErrorCode(), remote.size());
         } finally {
@@ -141,7 +142,7 @@ class PhaseOnePaymentMysqlTest {
         assertEquals(intent, paid.getPaymentIntentId());
         assertEquals("RECONCILED", paid.getReconciliationState());
         assertEquals(OrderStatusEnum.PAID.getCode(), orderStatus());
-        verify(notifications, times(1)).notifyNewOrder(MERCHANT);
+        verifyPaidNotificationEnqueuedOnce();
         System.out.println("LAB bind recovery calls=2 keys=1 remoteObjects=1 order=PAID notifications=1");
     }
 
@@ -178,7 +179,7 @@ class PhaseOnePaymentMysqlTest {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM stripe_payment_events WHERE event_id=?",
                 Integer.class, eventId));
         verify(gateway).retrievePaymentIntent(intent);
-        verify(notifications, times(1)).notifyNewOrder(MERCHANT);
+        verifyPaidNotificationEnqueuedOnce();
         System.out.println("LAB concurrent webhook/retrieve order=PAID receipts=1 notifications=1");
     }
 
@@ -220,7 +221,7 @@ class PhaseOnePaymentMysqlTest {
         assertEquals(afterRefund, orderStatus());
         assertEquals("RECONCILED", records.selectPaymentByOrderId(orderId).getReconciliationState());
         assertEquals(8, jdbc.queryForObject("SELECT stock FROM product WHERE id=?", Integer.class, productId));
-        verify(notifications).notifyNewOrder(MERCHANT);
+        verifyPaidNotificationEnqueuedOnce();
         verify(refunds).createRefund(eq(intent), eq(1234L), anyString());
         System.out.printf("LAB late success refund=%s orderStatus=%d responses=[%d,%d] receipts=%d stock=8 notifications=1%n",
                 refundSnapshotStatus, afterRefund, first, replay, receipts);
@@ -270,12 +271,24 @@ class PhaseOnePaymentMysqlTest {
         assertEquals(1, receipts);
         assertEquals(OrderStatusEnum.PAID.getCode(), orderStatus());
         assertEquals("RECONCILED", records.selectPaymentByOrderId(orderId).getReconciliationState());
-        verify(notifications, times(1)).notifyNewOrder(MERCHANT);
+        verifyPaidNotificationEnqueuedOnce();
         assertEquals("processed", redelivery);
         System.out.printf("LAB duplicate: waiters=2 first=%s replay=%s order=PAID receipts=%d notifications=1%n",
                 acknowledgements, redelivery, receipts);
         assertEquals(List.of("processed", "processed"), acknowledgements,
                 "A duplicate delivery of the already recorded event should return normally");
+    }
+
+    private void verifyPaidNotificationEnqueuedOnce() {
+        org.mockito.ArgumentCaptor<OrderPaidMessage> captor =
+                org.mockito.ArgumentCaptor.forClass(OrderPaidMessage.class);
+        verify(orderEventProducer, times(1)).enqueueOrderPaid(captor.capture());
+        OrderPaidMessage message = captor.getValue();
+        assertEquals("order.paid:" + orderId, message.getMessageId());
+        assertEquals(orderId, message.getOrderId());
+        assertEquals(USER, message.getUserId());
+        assertEquals(MERCHANT, message.getMerchantId());
+        assertNotNull(message.getPaidAt());
     }
 
     private String deliverDuplicate() {

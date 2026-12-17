@@ -5,12 +5,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
+import org.example.takeout.infrastructure.messaging.inbox.InboxAlreadyConsumedException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.message.BaseMessage;
 import org.example.takeout.infrastructure.messaging.message.MessageProcessor;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
 import org.springframework.amqp.core.Message;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -74,7 +74,7 @@ public class MessageConsumerHandler {
     ) throws Exception {
         try {
             return inboxConsumeService.consume(message, queueId, processor);
-        } catch (DuplicateKeyException e) {
+        } catch (InboxAlreadyConsumedException e) {
             return true;
         }
     }

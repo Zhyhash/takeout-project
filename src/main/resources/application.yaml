@@ -59,6 +59,9 @@ jwt:
   secret: ${JWT_SECRET}
   expire-days: 7
 
+# 普通 @Scheduled 任务共用的默认调度器线程数（SchedulingConfig）
+taskScheduler: 4
+
 # Test-only Stripe. Actual key values must be supplied by the runtime environment.
 payment:
   stripe:

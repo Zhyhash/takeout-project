@@ -1,5 +1,6 @@
 package org.example.takeout.infrastructure.messaging.config;
 
+import org.example.takeout.Config.SchedulingConfig;
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
 import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.infrastructure.messaging.outbox.OutboxDispatcher;
@@ -36,8 +37,9 @@ class RabbitMQConfigTest {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(JacksonAutoConfiguration.class,
                         RabbitAutoConfiguration.class, TaskSchedulingAutoConfiguration.class))
-                .withUserConfiguration(RabbitMQConfig.class, OrderRabbitMQConfig.class, OrderListener.class,
-                        MessageProducer.class, OutboxDispatcher.class, SchedulingConfiguration.class)
+                .withUserConfiguration(RabbitMQConfig.class, SchedulingConfig.class, OrderRabbitMQConfig.class,
+                        OrderListener.class, MessageProducer.class, OutboxDispatcher.class,
+                        SchedulingConfiguration.class)
                 .withBean(OutboxMapper.class, () -> mock(OutboxMapper.class))
                 .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
                 .withPropertyValues("spring.rabbitmq.listener.simple.auto-startup=false",

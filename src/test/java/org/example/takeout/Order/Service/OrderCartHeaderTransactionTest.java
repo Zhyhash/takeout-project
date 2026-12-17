@@ -13,19 +13,11 @@ import org.example.takeout.Order.Entity.Order;
 import org.example.takeout.Order.Mapper.OrderConvertor;
 import org.example.takeout.Order.Mapper.OrderMapper;
 import org.example.takeout.Order.Support.OrderRequestFingerprint;
-import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
-import org.example.takeout.Order.messaging.message.OrderMessage;
-import org.example.takeout.Order.messaging.producer.OrderEventProducer;
-import org.example.takeout.infrastructure.messaging.outbox.OutboxMapper;
-import org.example.takeout.infrastructure.messaging.productor.MessageProducer;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mapstruct.factory.Mappers;
 import org.mybatis.spring.annotation.MapperScan;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -37,7 +29,6 @@ import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
 import org.springframework.transaction.support.TransactionTemplate;
-import tools.jackson.databind.ObjectMapper;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
@@ -63,16 +54,13 @@ class OrderCartHeaderTransactionTest {
     @Autowired private CartMapper cartMapper;
     @Autowired private JdbcTemplate jdbcTemplate;
     @Autowired private OrderItemService orderItemService;
-    @Autowired private RabbitTemplate rabbitTemplate;
     @Autowired private PlatformTransactionManager transactionManager;
-    @Autowired private ObjectMapper objectMapper;
 
     private CreateOrderDTO request;
     private String requestHash;
 
     @BeforeEach
     void resetDatabase() {
-        clearInvocations(rabbitTemplate);
         reset(orderItemService);
         when(orderItemService.decreaseStocksOrderedByProductId(anyList())).thenReturn(Map.of());
         when(orderItemService.buildOrderItems(any(), anyList(), anyMap(), anyMap())).thenReturn(List.of());
@@ -158,11 +146,6 @@ class OrderCartHeaderTransactionTest {
         requestHash = new OrderRequestFingerprint().calculate(request);
     }
 
-    @AfterEach
-    void verifyOutboxEnqueueDoesNotSendToRabbit() {
-        verifyNoInteractions(rabbitTemplate);
-    }
-
     @Test
     void checkoutConsumptionRequiresExistingTransactionBeforeChangingCart() {
         OrderDataContext snapshot = snapshot(ITEM_ID);
@@ -188,7 +171,7 @@ class OrderCartHeaderTransactionTest {
         assertNull(boundMerchant());
         assertEquals(requestHash, jdbcTemplate.queryForObject(
                 "SELECT request_hash FROM orders WHERE id = ?", String.class, order.getId()));
-        assertOrderCreatedOutbox(order);
+        assertEquals(0, outboxCount());
     }
 
     @Test
@@ -207,20 +190,19 @@ class OrderCartHeaderTransactionTest {
         assertEquals(1, cartMapper.selectById(ITEM_ID).getQuantity());
         assertEquals(6, cartMapper.selectById(ITEM_ID).getVersion());
         assertEquals(MERCHANT_ID, boundMerchant());
-        assertEquals(1, outboxCount());
+        assertEquals(0, outboxCount());
         verify(orderItemService, times(1)).decreaseStocksOrderedByProductId(anyList());
         verify(orderItemService, times(1)).saveBatch(anyList());
     }
 
     @Test
-    void outerTransactionFailureRollsBackOrderCartAndOutboxTogether() {
+    void outerTransactionFailureRollsBackOrderAndCartTogether() {
         TransactionTemplate transaction = new TransactionTemplate(transactionManager);
 
         assertThrows(BusinessException.class, () -> transaction.execute(status -> {
             Order order = create(snapshot(ITEM_ID));
 
-            assertEquals(1, outboxCount());
-            assertOrderCreatedOutbox(order);
+            assertEquals(0, outboxCount());
 
             throw new BusinessException(ResultCodeEnum.BUSINESS_ERROR, "outer transaction failed");
         }));
@@ -309,7 +291,7 @@ class OrderCartHeaderTransactionTest {
 
         assertEquals(ResultCodeEnum.PARAM_ERROR, failure.getCodeEnum());
         assertEquals(1, orderCount());
-        assertEquals(1, outboxCount());
+        assertEquals(0, outboxCount());
         assertEquals(2, cartMapper.selectById(402L).getQuantity());
         assertEquals(4, cartMapper.selectById(402L).getVersion());
         assertEquals(MERCHANT_ID, boundMerchant());
@@ -351,31 +333,11 @@ class OrderCartHeaderTransactionTest {
         return jdbcTemplate.queryForObject("SELECT COUNT(*) FROM mq_outbox", Integer.class);
     }
 
-    private void assertOrderCreatedOutbox(Order order) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT message_id, message_type, `exchange`, routing_key, payload "
-                        + "FROM mq_outbox WHERE message_id = ?", "order.created:" + order.getId());
-        assertEquals(1, rows.size());
-
-        Map<String, Object> event = rows.get(0);
-        assertEquals("order.created:" + order.getId(), event.get("message_id"));
-        assertEquals(OrderRabbitMQConfig.ORDER_CREATED_MESSAGE_TYPE, event.get("message_type"));
-        assertEquals(OrderRabbitMQConfig.ORDER_EXCHANGE, event.get("exchange"));
-        assertEquals(OrderRabbitMQConfig.ORDER_ROUTING_KEY, event.get("routing_key"));
-
-        OrderMessage payload = objectMapper.readValue((String) event.get("payload"), OrderMessage.class);
-        assertEquals("order.created:" + order.getId(), payload.getMessageId());
-        assertEquals(order.getId(), payload.getOrderId());
-        assertEquals(USER_ID, payload.getUserId());
-        assertEquals(order.getCreateTime(), payload.getCreateTime());
-    }
-
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement
     @Import({MybatisPlusConfig.class, CartHeaderManager.class, CartCommandService.class,
-            OrderTransactionExecutor.class, MessageProducer.class, OrderEventProducer.class,
-            JacksonAutoConfiguration.class})
-    @MapperScan(basePackageClasses = {CartMapper.class, CartHeaderMapper.class, OrderMapper.class, OutboxMapper.class},
+            OrderTransactionExecutor.class})
+    @MapperScan(basePackageClasses = {CartMapper.class, CartHeaderMapper.class, OrderMapper.class},
             annotationClass = org.apache.ibatis.annotations.Mapper.class)
     static class TestConfig {
         @Bean
@@ -402,11 +364,6 @@ class OrderCartHeaderTransactionTest {
         @Bean
         OrderItemService orderItemService() {
             return mock(OrderItemService.class);
-        }
-
-        @Bean
-        RabbitTemplate rabbitTemplate() {
-            return mock(RabbitTemplate.class);
         }
     }
 }

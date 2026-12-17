@@ -68,6 +68,7 @@ sequenceDiagram
 - **购物车锁保护消费。** 事务内对用户 `cart_header` 执行 `FOR UPDATE`，逐项要求现有数量不少于结算快照数量，再扣减并删除零数量条目；只有车中再无条目才解绑商家。总表锁持有到事务结束。
 - **库存按固定顺序更新。** 按商品 ID 升序扣库；每件商品先 `SELECT ... FOR UPDATE` 锁定商品行并读取 `stock_version`，再执行同时要求该版本、未删除、已上架、库存充足的扣减 SQL。订单明细保存本次实际扣减对应的 `stock_version`，而不是准备阶段商品快照中的版本。`version + 1` 没有匹配旧版本的条件，这条路径依靠行锁和条件更新，没有乐观锁重试；扣完变零则改为售罄。
 - **缓存失效不提前发生。** 库存从有货变无货时，同事务写入失效任务并登记提交回调；提交后才删除 Redis。任务写入异常会回滚订单，提交后的 Redis 删除故障仅记录日志，由任务补偿，见 [04 商品缓存](04-product-cache.md)。
+- **不产生建单 MQ 事件。** `createOrder` 相关的 `order.created` 任务/消息当前是无用的：订单创建事务不再向 `mq_outbox` 写入 `order.created`，`order.created.queue` 也没有消费者；`OrderMessage`、`ORDER_CREATED_*` 常量、`OrderEventProducer.enqueueOrderCreated`、队列/绑定及旧迁移只是保存保留，不产生实际任务。这是初期没有决定好锁方案时的过渡设计，当前下单链路不依赖它；支付成功提醒走 `order.paid`，见 [RabbitMQ 当前拓扑与消息处理](../RabbitMQ当前拓扑与消息处理.md)。
 
 ## 4. 异常与边界情况
 

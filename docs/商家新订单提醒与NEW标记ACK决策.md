@@ -35,10 +35,12 @@
 
 ## 当前链路
 
+> **必要性说明（2026-12-16）**：把支付成功后的 SSE 提醒改由 RabbitMQ 投递并不必要，主要是为了使用 MQ 而额外接入（为用为用）。原有在支付事务提交后异步执行 SSE 通知的方式已经足够完成推送，无需 MQ；引入 Outbox、队列、消费者和 Inbox 后链路更长，也没有把 SSE 变成可靠送达。
+
 一笔订单的 NEW 生命周期如下：
 
 1. 用户支付成功，订单进入 `PAID`，`merchant_seen` 保持为 `false`。
-2. 支付事务提交后，后端通过 SSE 发送 `NEW_ORDER`，提醒在线商家刷新订单。
+2. 支付状态 CAS 成功时，在同一支付事务内向 `mq_outbox` 写入 `order.paid` 事件（message ID 为 `order.paid:<orderId>`）。事务提交后由 Outbox 调度器发布到 `order.exchange` / `order.paid.queue`，`OrderPaidConsumer` 消费时先写 Inbox 去重，再调用 `OrderMessageService.notifyMerchantNewOrder`，最终由 `MerchantSseService` 向在线商家发送 `NEW_ORDER`，提醒页面刷新订单。
 3. 商家首次打开页面或 SSE 重连时，前端应调用 `/merchant/orders/unseen`，取得当前仍未确认查看的 `PAID` 待接单订单 ID，结果按创建时间、ID 升序。
 4. 前端通过 `/merchant/orders` 获取完整的 `MerchantOrderListVO`，展示订单内容和 NEW 标记。
 5. 这批订单已经进入可见界面后，前端批量调用 `PATCH /merchant/orders/seen`。

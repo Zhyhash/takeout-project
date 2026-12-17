@@ -12,8 +12,6 @@ import org.example.takeout.Order.Entity.OrderItem;
 import org.example.takeout.Order.Enums.OrderStatusEnum;
 import org.example.takeout.Order.Mapper.OrderConvertor;
 import org.example.takeout.Order.Mapper.OrderMapper;
-import org.example.takeout.Order.messaging.message.OrderMessage;
-import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.jspecify.annotations.NonNull;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -28,7 +26,8 @@ import java.util.UUID;
 
 /**
  * 订单创建事务服务。
- * 负责在同一事务内幂等创建订单、消费购物车、扣减库存并保存明细和建单事件。
+ * 负责在同一事务内幂等创建订单、消费购物车、扣减库存并保存明细。
+ * 不产生 order.created MQ 事件；该链路是无用遗留，仅保留早期定义。
  */
 @Service
 @RequiredArgsConstructor
@@ -37,7 +36,6 @@ public class OrderTransactionExecutor {
     private final OrderConvertor orderConvertor;
     private final OrderMapper orderMapper;
     private final CartCommandService cartCommandService;
-    private final OrderEventProducer orderEventProducer;
 
     @Transactional(rollbackFor = Exception.class)
     public Order executeOrderCreation(OrderDataContext orderDataContext, CreateOrderDTO createOrderDTO,
@@ -100,9 +98,6 @@ public class OrderTransactionExecutor {
                 orderDataContext.getAvailableItems(), orderDataContext.getProductMap(), stockVersions);
         orderItemService.saveBatch(orderItems);
 
-        OrderMessage event = new OrderMessage("order.created:" + order.getId(), order.getId(), order.getCreateTime());
-        event.setUserId(order.getUserId());
-        orderEventProducer.enqueueOrderCreated(event);
         return order;
     }
     private @NonNull String createOrderNo() {

@@ -1,6 +1,7 @@
 package org.example.takeout.Payment.Config;
 
 import com.stripe.StripeClient;
+import org.example.takeout.Config.SchedulingConfig;
 import org.example.takeout.Order.Mapper.OrderMapper;
 import org.example.takeout.Order.Service.OrderItemService;
 import org.example.takeout.Payment.Gateway.StripePaymentGateway;
@@ -24,7 +25,8 @@ import static org.mockito.Mockito.mock;
 
 class StripePaymentConfigurationTest {
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
-            .withUserConfiguration(StripePaymentConfiguration.class, RefundTestConfiguration.class);
+            .withUserConfiguration(StripePaymentConfiguration.class, SchedulingConfig.class,
+                    RefundTestConfiguration.class);
 
     @Test
     void stripeBeansAreAbsentWhenStripePaymentsAreDisabled() {

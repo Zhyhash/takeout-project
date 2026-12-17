@@ -4,10 +4,11 @@ import com.rabbitmq.client.Channel;
 import org.example.takeout.Common.Exception.BusinessException;
 import org.example.takeout.Common.Result.ResultCodeEnum;
 import org.example.takeout.Order.messaging.config.OrderRabbitMQConfig;
-import org.example.takeout.Order.messaging.message.OrderMessage;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
 import org.example.takeout.infrastructure.messaging.consumer.MessageConsumerHandler;
 import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
+import org.example.takeout.infrastructure.messaging.inbox.InboxAlreadyConsumedException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.queue.QueueService;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,9 +39,9 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
-class OrderCreatedConsumerTest {
+class OrderPaidConsumerTest {
 
-    private static final String QUEUE_NAME = OrderRabbitMQConfig.ORDER_QUEUE;
+    private static final String QUEUE_NAME = OrderRabbitMQConfig.ORDER_PAID_QUEUE;
     private static final long QUEUE_ID = 17L;
     private static final long DELIVERY_TAG = 804L;
 
@@ -59,15 +60,15 @@ class OrderCreatedConsumerTest {
     @Mock
     private Channel channel;
 
-    private OrderCreatedConsumer consumer;
-    private OrderMessage orderMessage;
+    private OrderPaidConsumer consumer;
+    private OrderPaidMessage orderMessage;
     private Message rawMessage;
 
     @BeforeEach
     void setUp() {
         MessageConsumerHandler consumerHandler = new MessageConsumerHandler(queueService, inboxConsumeService, failureRecorder);
-        consumer = new OrderCreatedConsumer(consumerHandler, orderMessageService);
-        orderMessage = new OrderMessage("event-1", 42L,
+        consumer = new OrderPaidConsumer(consumerHandler, orderMessageService);
+        orderMessage = new OrderPaidMessage("event-1", 42L, 101L, 201L,
                 LocalDateTime.of(2026, 12, 6, 10, 30));
 
         MessageProperties properties = new MessageProperties();
@@ -105,13 +106,27 @@ class OrderCreatedConsumerTest {
     void duplicateMessageIsAcknowledgedWithoutReject() throws Exception {
         givenQueueId(QUEUE_ID);
         when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any()))
-                .thenThrow(new DuplicateKeyException("duplicate inbox key"));
+                .thenThrow(new InboxAlreadyConsumedException("duplicate inbox key", null));
 
         consumer.handle(orderMessage, channel, rawMessage);
 
         verifyNoInteractions(failureRecorder);
         verify(inboxConsumeService).consume(eq(orderMessage), eq(QUEUE_ID), any());
         verify(channel).basicAck(DELIVERY_TAG, false);
+        verifyNoMoreInteractions(channel);
+    }
+
+    @Test
+    void businessDuplicateKeyExceptionIsRejectedForRetry() throws Exception {
+        givenQueueId(QUEUE_ID);
+        DuplicateKeyException failure = new DuplicateKeyException("business unique key conflict");
+        when(inboxConsumeService.consume(eq(orderMessage), eq(QUEUE_ID), any())).thenThrow(failure);
+
+        consumer.handle(orderMessage, channel, rawMessage);
+
+        verify(failureRecorder).record("event-1", QUEUE_NAME, failure);
+        verify(inboxConsumeService).consume(eq(orderMessage), eq(QUEUE_ID), any());
+        verify(channel).basicReject(DELIVERY_TAG, true);
         verifyNoMoreInteractions(channel);
     }
 

@@ -3,11 +3,13 @@ package org.example.takeout.Order.messaging.consumer;
 import com.rabbitmq.client.Channel;
 import org.apache.ibatis.annotations.Mapper;
 import org.example.takeout.Config.MybatisPlusConfig;
-import org.example.takeout.Order.messaging.message.OrderMessage;
+import org.example.takeout.Merchant.Service.MerchantSseService;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
 import org.example.takeout.infrastructure.messaging.consumer.MessageConsumerHandler;
 import org.example.takeout.infrastructure.messaging.consumer.failure.FailureRecorder;
 import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureClassifier;
 import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureMapper;
+import org.example.takeout.infrastructure.messaging.inbox.InboxAlreadyConsumedException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxConsumeService;
 import org.example.takeout.infrastructure.messaging.inbox.InboxMapper;
 import org.example.takeout.infrastructure.messaging.queue.MqQueueMapper;
@@ -42,13 +44,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.*;
 
 /** Creates and drops a private schema on the local MySQL server selected by the test port. */
 @SpringJUnitConfig(OrderMessageServiceMysqlTest.TestConfig.class)
@@ -56,10 +52,12 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class OrderMessageServiceMysqlTest {
 
-    private static final String MESSAGE_ID = "order-created-42";
+    private static final String MESSAGE_ID = "order-paid-42";
+    private static final long USER_ID = 101L;
+    private static final long MERCHANT_ID = 201L;
     private static final long ORDER_ID = 42L;
     private static final long DELIVERY_TAG = 804L;
-    private static final String ORDER_QUEUE = "order.created.queue";
+    private static final String ORDER_QUEUE = "order.paid.queue";
     private static final String OTHER_QUEUE = "other.order.queue";
 
     @Autowired
@@ -69,13 +67,16 @@ class OrderMessageServiceMysqlTest {
     private InboxConsumeService inboxConsumeService;
 
     @Autowired
-    private OrderCreatedConsumer consumer;
+    private OrderPaidConsumer consumer;
 
     @Autowired
     private FailureRecorder failureRecorder;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private MerchantSseService merchantSseService;
 
     @Autowired
     private DataSource dataSource;
@@ -87,6 +88,7 @@ class OrderMessageServiceMysqlTest {
     void resetInbox() {
         jdbcTemplate.update("DELETE FROM mq_inbox");
         jdbcTemplate.update("DELETE FROM mq_message_failure");
+        reset(merchantSseService);
         orderQueueId = jdbcTemplate.queryForObject("SELECT id FROM mq_queue WHERE queue_name = ?", Long.class, ORDER_QUEUE);
         otherQueueId = jdbcTemplate.queryForObject("SELECT id FROM mq_queue WHERE queue_name = ?", Long.class, OTHER_QUEUE);
     }
@@ -117,9 +119,10 @@ class OrderMessageServiceMysqlTest {
     @Test
     void mapperWritesToInboxTableCreatedByProductionMigration() throws Exception {
         assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
-                orderMessageService::processOrder)).isTrue();
+                orderMessageService::notifyMerchantNewOrder)).isTrue();
 
         assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
+        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
     }
 
     @Nested
@@ -127,12 +130,12 @@ class OrderMessageServiceMysqlTest {
 
         @Test
         void processesOrderAfterInboxInsertAndCommitsBeforeAcknowledgement() throws Exception {
-            OrderMessage message = spy(orderMessage());
+            OrderPaidMessage message = spy(orderMessage());
             doReturn("new order delivery").when(message).toString();
             doAnswer(invocation -> {
                 assertInboxInsertIsInActiveTransaction();
                 return invocation.callRealMethod();
-            }).when(message).getOrderId();
+            }).when(message).getMerchantId();
             Channel channel = mock(Channel.class);
             doAnswer(invocation -> {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
@@ -142,7 +145,7 @@ class OrderMessageServiceMysqlTest {
 
             consumer.handle(message, channel, rawDelivery());
 
-            verify(message).getOrderId();
+            verify(message).getMerchantId();
             verify(channel).basicAck(DELIVERY_TAG, false);
             verifyNoMoreInteractions(channel);
             assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
@@ -152,58 +155,75 @@ class OrderMessageServiceMysqlTest {
         void duplicateCompositeKeySkipsProcessingAndConsumerAcknowledges() throws Exception {
             jdbcTemplate.update("INSERT INTO mq_inbox (queue_id, message_id) VALUES (?, ?)",
                     orderQueueId, MESSAGE_ID);
-            OrderMessage message = spy(orderMessage());
+            OrderPaidMessage message = spy(orderMessage());
             doReturn("duplicate order delivery").when(message).toString();
             Channel channel = mock(Channel.class);
 
             assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
-                    orderMessageService::processOrder))
-                    .isInstanceOf(DuplicateKeyException.class);
+                    orderMessageService::notifyMerchantNewOrder))
+                    .isInstanceOf(InboxAlreadyConsumedException.class)
+                    .hasCauseInstanceOf(DuplicateKeyException.class);
             consumer.handle(message, channel, rawDelivery());
 
-            verify(message, never()).getOrderId();
+            verify(message, never()).getMerchantId();
             verify(channel).basicAck(DELIVERY_TAG, false);
             verifyNoMoreInteractions(channel);
             assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
+        void processorDuplicateKeyExceptionIsNotConvertedToInboxAlreadyConsumed() {
+            DuplicateKeyException businessFailure = new DuplicateKeyException("business unique key conflict");
+            OrderPaidMessage message = spy(orderMessage());
+            doAnswer(invocation -> {
+                assertInboxInsertIsInActiveTransaction();
+                throw businessFailure;
+            }).when(message).getMerchantId();
+
+            assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
+                    orderMessageService::notifyMerchantNewOrder))
+                    .isSameAs(businessFailure);
+
+            assertThat(queueIdsForMessage()).isEmpty();
+        }
+
+        @Test
         void processingFailureRollsBackInboxAndLeavesKeyAvailableForRetry() throws Exception {
             IllegalStateException processingFailure = new IllegalStateException("order processing failed");
-            OrderMessage message = spy(orderMessage());
+            OrderPaidMessage message = spy(orderMessage());
             doAnswer(invocation -> {
                 assertInboxInsertIsInActiveTransaction();
                 throw processingFailure;
-            }).when(message).getOrderId();
+            }).when(message).getMerchantId();
 
             assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
-                    orderMessageService::processOrder))
+                    orderMessageService::notifyMerchantNewOrder))
                     .isSameAs(processingFailure);
 
             assertThat(queueIdsForMessage()).isEmpty();
             assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
-                    orderMessageService::processOrder)).isTrue();
+                    orderMessageService::notifyMerchantNewOrder)).isTrue();
             assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
         void sameMessageIdIsProcessedIndependentlyByDifferentQueues() throws Exception {
-            OrderMessage firstDelivery = spy(orderMessage());
-            OrderMessage secondDelivery = spy(orderMessage());
+            OrderPaidMessage firstDelivery = spy(orderMessage());
+            OrderPaidMessage secondDelivery = spy(orderMessage());
 
             assertThat(inboxConsumeService.consume(firstDelivery, orderQueueId,
-                    orderMessageService::processOrder)).isTrue();
+                    orderMessageService::notifyMerchantNewOrder)).isTrue();
             assertThat(inboxConsumeService.consume(secondDelivery, otherQueueId,
-                    orderMessageService::processOrder)).isTrue();
+                    orderMessageService::notifyMerchantNewOrder)).isTrue();
 
-            verify(firstDelivery).getOrderId();
-            verify(secondDelivery).getOrderId();
+            verify(firstDelivery).getMerchantId();
+            verify(secondDelivery).getMerchantId();
             assertThat(queueIdsForMessage()).containsExactly(orderQueueId, otherQueueId);
         }
 
         @Test
         void mysqlLockWaitTimeoutPropagatesAndConsumerRequeues() throws Exception {
-            OrderMessage message = spy(orderMessage());
+            OrderPaidMessage message = spy(orderMessage());
             doReturn("locked order delivery").when(message).toString();
             Channel channel = mock(Channel.class);
 
@@ -216,13 +236,13 @@ class OrderMessageServiceMysqlTest {
                     assertThat(insert.executeUpdate()).isEqualTo(1);
 
                     assertThatThrownBy(() -> inboxConsumeService.consume(message, orderQueueId,
-                            orderMessageService::processOrder))
+                            orderMessageService::notifyMerchantNewOrder))
                             .isInstanceOf(CannotAcquireLockException.class)
                             .rootCause().isInstanceOfSatisfying(SQLException.class,
                                     failure -> assertThat(failure.getErrorCode()).isEqualTo(1205));
                     consumer.handle(message, channel, rawDelivery());
 
-                    verify(message, never()).getOrderId();
+                    verify(message, never()).getMerchantId();
                     verify(channel).basicReject(DELIVERY_TAG, true);
                     verifyNoMoreInteractions(channel);
                     assertThat(queueIdsForMessage()).isEmpty();
@@ -233,18 +253,18 @@ class OrderMessageServiceMysqlTest {
 
             assertThat(queueIdsForMessage()).isEmpty();
             assertThat(inboxConsumeService.consume(orderMessage(), orderQueueId,
-                    orderMessageService::processOrder)).isTrue();
+                    orderMessageService::notifyMerchantNewOrder)).isTrue();
             assertThat(queueIdsForMessage()).containsExactly(orderQueueId);
         }
 
         @Test
         void lockExceptionAfterInsertRollsBackBeforeConsumerRequeues() throws Exception {
-            OrderMessage message = spy(orderMessage());
+            OrderPaidMessage message = spy(orderMessage());
             doReturn("order delivery with processing timeout").when(message).toString();
             doAnswer(invocation -> {
                 assertInboxInsertIsInActiveTransaction();
                 throw new CannotAcquireLockException("order processing lock wait timed out");
-            }).when(message).getOrderId();
+            }).when(message).getMerchantId();
             Channel channel = mock(Channel.class);
             doAnswer(invocation -> {
                 assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
@@ -273,8 +293,9 @@ class OrderMessageServiceMysqlTest {
                 "SELECT queue_id FROM mq_inbox WHERE message_id = ? ORDER BY queue_id", Long.class, MESSAGE_ID);
     }
 
-    private static OrderMessage orderMessage() {
-        return new OrderMessage(MESSAGE_ID, ORDER_ID, LocalDateTime.of(2026, 12, 5, 10, 0));
+    private static OrderPaidMessage orderMessage() {
+        return new OrderPaidMessage(MESSAGE_ID, ORDER_ID, USER_ID, MERCHANT_ID,
+                LocalDateTime.of(2026, 12, 5, 10, 0));
     }
 
     private static Message rawDelivery() {
@@ -287,7 +308,7 @@ class OrderMessageServiceMysqlTest {
     @Configuration(proxyBeanMethods = false)
     @EnableTransactionManagement
     @Import({MybatisPlusConfig.class, OrderMessageService.class, InboxConsumeService.class,
-            MessageConsumerHandler.class, OrderCreatedConsumer.class, QueueService.class,
+            MessageConsumerHandler.class, OrderPaidConsumer.class, QueueService.class,
             FailureRecorder.class, MessageFailureClassifier.class})
     @MapperScan(basePackageClasses = {InboxMapper.class, MqQueueMapper.class, MessageFailureMapper.class},
             annotationClass = Mapper.class)
@@ -328,6 +349,11 @@ class OrderMessageServiceMysqlTest {
         @Bean
         DataSource dataSource(TestDatabase database) {
             return database.dataSource();
+        }
+
+        @Bean
+        MerchantSseService merchantSseService() {
+            return mock(MerchantSseService.class);
         }
 
         @Bean

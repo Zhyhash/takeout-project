@@ -21,6 +21,7 @@ import org.example.takeout.Order.Service.OrderService;
 import org.example.takeout.Order.Service.OrderTransactionExecutor;
 import org.example.takeout.Order.Support.OrderProductSummaryBuilder;
 import org.example.takeout.Order.Support.OrderRequestFingerprint;
+import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -104,10 +105,10 @@ class MerchantOrderSeenDatabaseTest {
                 """);
         OrderItemService orderItemService = mock(OrderItemService.class);
         MerchantSseService sseService = mock(MerchantSseService.class);
-        OrderService orderService = new OrderService(mock(OrderTransactionExecutor.class),
+        OrderService orderService = new OrderService(mock(OrderEventProducer.class), mock(OrderTransactionExecutor.class),
                 orderItemService, mock(OrderItemMapper.class), session.getMapper(OrderMapper.class),
                 mock(OrderVOAssembler.class), mock(OrderConvertor.class), mock(CartCheckoutService.class),
-                new OrderRequestFingerprint(), sseService,
+                new OrderRequestFingerprint(),
                 new org.example.takeout.Order.Domain.DeliveryFeeCalculator(), null);
         MerchantOrderViewService viewService = new MerchantOrderViewService(
                 Mappers.getMapper(MerchantOrderConverter.class), orderItemService,

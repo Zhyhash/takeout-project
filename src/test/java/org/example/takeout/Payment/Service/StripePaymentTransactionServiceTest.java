@@ -13,6 +13,8 @@ import org.example.takeout.Order.Mapper.OrderMapper;
 import org.example.takeout.Order.Service.OrderCommandService;
 import org.example.takeout.Order.Service.OrderItemService;
 import org.example.takeout.Order.Service.OrderService;
+import org.example.takeout.Order.messaging.message.OrderPaidMessage;
+import org.example.takeout.Order.messaging.producer.OrderEventProducer;
 import org.example.takeout.Payment.Config.StripePaymentProperties;
 import org.example.takeout.Payment.Config.StripePaymentRecoveryTask;
 import org.example.takeout.Payment.Config.StripeRefundRetryPolicy;
@@ -69,6 +71,7 @@ class StripePaymentTransactionServiceTest {
     @Autowired private OrderMapper orderMapper;
     @Autowired private OrderService orderService;
     @Autowired private MerchantSseService merchantSseService;
+    @Autowired private OrderEventProducer orderEventProducer;
     @Autowired private StripePaymentGateway gateway;
     @Autowired private StripeWebhookGateway webhookGateway;
     @Autowired private StripeWebhookService webhookService;
@@ -81,7 +84,7 @@ class StripePaymentTransactionServiceTest {
 
     @BeforeEach
     void setUp() {
-        reset(merchantSseService, gateway, refundGateway, webhookGateway);
+        reset(orderEventProducer, merchantSseService, gateway, refundGateway, webhookGateway);
         UserContextHolder.setUserId(USER_ID);
         jdbc.execute("DROP TABLE IF EXISTS order_stripe_refund_attempts");
         jdbc.execute("DROP TABLE IF EXISTS order_stripe_refunds");
@@ -222,8 +225,8 @@ class StripePaymentTransactionServiceTest {
         assertEquals(ReconciliationState.RECONCILED.code(),
                 orderPaymentMapper.selectPaymentByOrderId(ORDER_ID).getReconciliationState());
         assertEquals(2, paymentEventMapper.countEventsByEventId("evt_success_1") + paymentEventMapper.countEventsByEventId("evt_success_2"));
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -241,8 +244,8 @@ class StripePaymentTransactionServiceTest {
         assertEquals(OrderStatusEnum.PAID.getCode(), status());
         assertEquals("succeeded", payment().getStripeStatus());
         assertEquals(ReconciliationState.RECONCILED.code(), payment().getReconciliationState());
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -261,8 +264,8 @@ class StripePaymentTransactionServiceTest {
         assertEquals(OrderStatusEnum.PAID.getCode(), status());
         assertEquals("succeeded", payment().getStripeStatus());
         assertEquals(ReconciliationState.RECONCILED.code(), payment().getReconciliationState());
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -279,8 +282,8 @@ class StripePaymentTransactionServiceTest {
         assertEquals(OrderStatusEnum.PAID.getCode(), status());
         assertEquals("requires_payment_method", payment().getStripeStatus());
         assertEquals(ReconciliationState.PENDING.code(), payment().getReconciliationState());
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -296,8 +299,8 @@ class StripePaymentTransactionServiceTest {
         assertEquals(OrderStatusEnum.CANCELLED.getCode(), status());
         assertEquals("succeeded", payment().getStripeStatus());
         assertEquals(ReconciliationState.RECONCILED.code(), payment().getReconciliationState());
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -305,7 +308,7 @@ class StripePaymentTransactionServiceTest {
         transactions.recordWebhookPaymentEvent(new StripeWebhookEvent(
                 "evt_failed", "payment_intent.payment_failed", false, snapshot("requires_payment_method", 0L), null));
         assertEquals(OrderStatusEnum.PAYING.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
 
         StripePaymentSnapshot paid = snapshot("succeeded", 12_345L);
         transactions.recordWebhookPaymentEvent(new StripeWebhookEvent(
@@ -315,8 +318,8 @@ class StripePaymentTransactionServiceTest {
 
         assertEquals(OrderStatusEnum.PAID.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
         assertEquals("succeeded", orderPaymentMapper.selectPaymentByOrderId(ORDER_ID).getStripeStatus());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -331,7 +334,7 @@ class StripePaymentTransactionServiceTest {
         assertEquals(OrderStatusEnum.CANCELLED.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
         assertNull(orderMapper.selectById(ORDER_ID).getPayTime());
         assertEquals("requires_payment_method", orderPaymentMapper.selectPaymentByOrderId(ORDER_ID).getStripeStatus());
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
     }
 
     @Test
@@ -341,7 +344,7 @@ class StripePaymentTransactionServiceTest {
                 "evt_expired_success", "payment_intent.succeeded", false, snapshot("succeeded", 12_345L), null));
         assertEquals(OrderStatusEnum.PAID.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
         assertNotNull(orderMapper.selectById(ORDER_ID).getPayTime());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -374,8 +377,8 @@ class StripePaymentTransactionServiceTest {
 
         assertEquals(OrderStatusEnum.PAID.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
         assertEquals(1, paymentEventMapper.countEventsByEventId("evt_concurrent_success"));
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -414,7 +417,7 @@ class StripePaymentTransactionServiceTest {
         assertThrows(BusinessException.class, () -> orderService.payOrder(ORDER_ID));
 
         assertEquals(OrderStatusEnum.PAYING.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
     }
 
     @Test
@@ -438,12 +441,13 @@ class StripePaymentTransactionServiceTest {
         assertEquals("requires_payment_method", orderPaymentMapper.selectPaymentByOrderId(ORDER_ID).getStripeStatus());
         assertEquals(0, paymentEventMapper.countEventsByEventId("evt_retry"));
         verifyNoInteractions(merchantSseService);
+        clearInvocations(orderEventProducer);
 
         transactions.recordWebhookPaymentEvent(new StripeWebhookEvent(
                 "evt_retry", "payment_intent.succeeded", false, snapshot("succeeded", 12_345L), null));
         assertEquals(OrderStatusEnum.PAID.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
-        verifyNoMoreInteractions(merchantSseService);
+        verifyPaidNotificationEnqueuedOnce();
+        verifyNoInteractions(merchantSseService);
     }
 
     @Test
@@ -463,7 +467,7 @@ class StripePaymentTransactionServiceTest {
 
         assertEquals(OrderStatusEnum.PAYING.getCode(), orderMapper.selectById(ORDER_ID).getStatus());
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM stripe_payment_events", Integer.class));
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
     }
 
     @Test
@@ -555,7 +559,7 @@ class StripePaymentTransactionServiceTest {
         assertEquals(2, status());
         assertEquals(ReconciliationState.RECONCILED.code(), payment().getReconciliationState());
         assertEquals(7, stock());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -567,7 +571,7 @@ class StripePaymentTransactionServiceTest {
         assertEquals(2, result.orderStatus());
         assertNull(result.clientSecret());
         assertEquals("succeeded", payment().getStripeStatus());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -701,7 +705,7 @@ class StripePaymentTransactionServiceTest {
         transactions.syncPaymentStatusFromSnapshot(snapshot("requires_action", 0L));
         assertEquals("canceled", payment().getStripeStatus());
         assertEquals(10, stock());
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
     }
 
     @Test
@@ -728,7 +732,7 @@ class StripePaymentTransactionServiceTest {
         recoveryTask.recoverPendingPayments();
         assertEquals(2, status());
         assertEquals(7, stock());
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -738,12 +742,12 @@ class StripePaymentTransactionServiceTest {
         assertEquals(0, paymentEventMapper.countEventsByEventId("evt_db_retry"));
         assertEquals("requires_payment_method", payment().getStripeStatus());
         assertEquals(1, status());
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
         jdbc.execute("ALTER TABLE orders DROP CONSTRAINT reject_stripe_paid");
         transactions.recordWebhookPaymentEvent(successEvent("evt_db_retry"));
         assertEquals(2, status());
         assertEquals(1, paymentEventMapper.countEventsByEventId("evt_db_retry"));
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -867,7 +871,7 @@ class StripePaymentTransactionServiceTest {
         recoveryTask.recoverPendingPayments();
         transactions.recordWebhookPaymentEvent(successEvent("evt_unbound"));
         assertEquals(2, status());
-        verify(merchantSseService, times(1)).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
 
     @Test
@@ -892,25 +896,21 @@ class StripePaymentTransactionServiceTest {
     }
 
     @Test
-    void notificationIsAfterOutermostCommitAndNeverRunsForRolledBackStripeResult() {
+    void paidEventParticipatesInOuterTransactionAndRetriedEventEnqueuesAgain() {
         new TransactionTemplate(transactionManager).executeWithoutResult(tx -> {
             transactions.recordWebhookPaymentEvent(successEvent("evt_outer_rollback"));
             assertEquals(2, status());
+            verifyPaidNotificationEnqueuedOnce();
             verifyNoInteractions(merchantSseService);
             tx.setRollbackOnly();
         });
         assertEquals(1, status());
         assertEquals(0, paymentEventMapper.countEventsByEventId("evt_outer_rollback"));
         assertEquals("requires_payment_method", payment().getStripeStatus());
-        doAnswer(call -> {
-            assertEquals(2, status());
-            assertNotNull(orderMapper.selectById(ORDER_ID).getPayTime());
-            return null;
-        }).when(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        reset(orderEventProducer);
         transactions.recordWebhookPaymentEvent(successEvent("evt_outer_rollback"));
-        verify(merchantSseService).notifyNewOrder(MERCHANT_ID);
+        verifyPaidNotificationEnqueuedOnce();
     }
-
     @Test
     void malformedOrUnknownStripeStatusRemainsPendingAndIsNotAcknowledged() {
         StripePaymentSnapshot unknown = snapshot("unknown_future_status", 0L);
@@ -980,7 +980,7 @@ class StripePaymentTransactionServiceTest {
         assertEquals("REVIEW", payment().getReconciliationState());
         // 已收到并转人工，记下回执让 Stripe 停止重投。
         assertEquals(1, paymentEventMapper.countEventsByEventId("evt_conflict"));
-        verifyNoInteractions(merchantSseService);
+        verifyNoInteractions(orderEventProducer, merchantSseService);
     }
 
     @Test
@@ -1049,10 +1049,15 @@ class StripePaymentTransactionServiceTest {
         }
 
         @Bean
-        OrderService orderService(OrderMapper orderMapper, MerchantSseService merchantSseService,
-                                  OrderItemService items, OrderItemMapper itemMapper) {
-            return new OrderService(null, items, itemMapper, orderMapper, null, null, null, null,
-                    merchantSseService, new DeliveryFeeCalculator(), null);
+        OrderEventProducer orderEventProducer() {
+            return mock(OrderEventProducer.class);
+        }
+
+        @Bean
+        OrderService orderService(OrderMapper orderMapper, OrderItemService items, OrderItemMapper itemMapper,
+                                  OrderEventProducer orderEventProducer) {
+            return new OrderService(orderEventProducer, null, items, itemMapper, orderMapper, null, null, null, null,
+                    new DeliveryFeeCalculator(), null);
         }
 
         @Bean
@@ -1110,5 +1115,16 @@ class StripePaymentTransactionServiceTest {
             return mock(StripeRefundGateway.class);
         }
 
+    }
+    private void verifyPaidNotificationEnqueuedOnce() {
+        ArgumentCaptor<OrderPaidMessage> captor = ArgumentCaptor.forClass(OrderPaidMessage.class);
+        verify(orderEventProducer, times(1)).enqueueOrderPaid(captor.capture());
+        OrderPaidMessage message = captor.getValue();
+        assertEquals("order.paid:" + ORDER_ID, message.getMessageId());
+        assertEquals(ORDER_ID, message.getOrderId());
+        assertEquals(USER_ID, message.getUserId());
+        assertEquals(MERCHANT_ID, message.getMerchantId());
+        assertNotNull(message.getPaidAt());
+        verifyNoMoreInteractions(orderEventProducer);
     }
 }

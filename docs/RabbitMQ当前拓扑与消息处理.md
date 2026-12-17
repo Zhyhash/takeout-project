@@ -1,47 +1,65 @@
 # RabbitMQ 当前拓扑与消息处理
 
-2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
+2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，2026-12-16 更新为 `order.paid` 支付成功通知链路；方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
 
-## 订单创建事件拓扑
+> **必要性说明（2026-12-16）**：本次把支付成功后的商家 SSE 提醒改走 MQ 并不必要，主要是为了使用 MQ 而额外接入（为用而用）。原有“支付事务提交后异步执行 SSE 通知”的执行方式已经足够完成原有的推送消息，无需 MQ。引入 Outbox、队列、消费者和 Inbox 后链路更长、组件更多，而且 SSE 仍然不是可靠送达保证。
+
+> **无用遗留说明（createOrder）**：`createOrder` 相关的 `order.created` 任务/消息链路当前是无用的。订单创建事务已不再写入 `order.created` 消息，`order.created.queue` 也没有消费者；`OrderMessage`、`ORDER_CREATED_*` 常量、`OrderEventProducer.enqueueOrderCreated`、旧队列/绑定与迁移只是保存保留，不产生实际业务任务。它来自初期没有决定好锁方案时的过渡设计，不属于当前支付成功提醒链路。详见 [订单创建架构](architecture/02-order-creation.md)。
+
+## 订单支付成功事件拓扑
 
 ```mermaid
 flowchart LR
-    P[订单创建事务] --> O[(mq_outbox)]
+    P[payOrder / confirmOrderPayment<br/>支付事务] --> O[(mq_outbox)]
     O --> D[OutboxDispatcher]
     D --> X[order.exchange<br/>direct]
-    X -->|order.created| Q[order.created.queue<br/>quorum]
-    Q --> C[OrderCreatedConsumer]
+    X -->|order.paid| Q[order.paid.queue<br/>quorum]
+    Q --> C[OrderPaidConsumer]
     C --> I[(mq_inbox)]
+    C --> S[OrderMessageService.notifyMerchantNewOrder]
+    S --> E[MerchantSseService.notifyNewOrder<br/>尽力而为 SSE 刷新提醒]
     Q -->|达到投递上限或拒绝且不重入| DX[dead.exchange<br/>direct]
     DX -->|order.dead| DQ[order.dead.queue]
 ```
 
 | 角色 | 名称 | 类型与绑定 | 用途 |
 | --- | --- | --- | --- |
-| 业务交换机 | `order.exchange` | 持久化 Direct Exchange，非自动删除 | 接收订单创建事件 |
-| 业务队列 | `order.created.queue` | 持久化 Quorum Queue，通过 `order.created` 绑定到业务交换机 | 订单创建事件的消费入口 |
+| 业务交换机 | `order.exchange` | 持久化 Direct Exchange，非自动删除 | 接收订单支付成功事件 |
+| 业务队列 | `order.paid.queue` | 持久化 Quorum Queue，通过 `order.paid` 绑定到业务交换机 | 支付成功事件的消费入口 |
+| 历史遗留队列 | `order.created.queue` | 持久化 Quorum Queue，通过 `order.created` 绑定到业务交换机 | 早期 createOrder 过渡设计保留；当前无生产者写入、无消费者 |
 | 死信交换机 | `dead.exchange` | 持久化 Direct Exchange，非自动删除 | 接收业务队列转出的死信 |
 | 死信队列 | `order.dead.queue` | 持久化队列，通过 `order.dead` 绑定到死信交换机 | 保留超过投递上限或被拒绝且不重入的消息 |
 
-业务队列配置了 `x-delayed-retry-type=failed`、重试延迟下限 10 秒、上限 60 秒和 `x-delivery-limit=3`。达到投递上限后，消息按死信交换机和 routing key 转入 `order.dead.queue`。
+两个业务队列都配置了 `x-delayed-retry-type=failed`、重试延迟下限 10 秒、上限 60 秒和 `x-delivery-limit=3`。达到投递上限后，消息按死信交换机和 routing key 转入 `order.dead.queue`。
 
 `DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`，方法正常返回后 ACK。`RecoveryScheduler` 按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)重放到原队列，匹配到该队列的 Inbox 记录后清理失败信息。
 
 ## 生产与消费
 
-订单创建事务在写入订单、订单明细及相关库存/购物车变更后，将 `order.created` 消息写入 `mq_outbox`。Outbox 写入参与当前订单事务，因此订单事务回滚时不会留下待发布事件。当前消息类型为 `order.created`，routing key 为 `order.created`，message ID 形如 `order.created:<orderId>`。消息包含订单 ID、用户 ID 和创建时间。
+### `order.paid`：支付成功通知（当前使用）
 
-`OutboxDispatcher` 首次扫描前和每轮结束后默认等待 5 秒，每轮最多查询 100 条到期记录。`outbox.dispatch.interval-ms` 可覆盖此间隔。发布使用 correlated publisher confirms，等待确认最多 10 秒，并启用 mandatory returns 检测不可路由消息。只有收到 ACK 且消息没有被退回时，才把 outbox 记录标为完成。发送前会先独立提交认领状态和下次重试时间，避免多实例同时领取同一条记录。
+`OrderService.payOrder`（本地模拟支付）与 `OrderService.confirmOrderPayment`（Stripe 可信支付成功确认）在支付状态 CAS 成功后，构造 `OrderPaidMessage` 并调用 `OrderEventProducer.enqueueOrderPaid`。消息在三者之一的事务内写入 `mq_outbox`：本地模拟支付的订单事务，或 Stripe 支付快照应用的本地事务。Outbox 写入参与当前事务，支付事务回滚时不会留下待发布事件。
 
-调度器首次认领时将下次尝试时间推迟 60 秒，后续退避依次为 120、240 秒，最长 300 秒。认领成功后，发送失败、确认超时或未能写入完成状态的记录会在到期后重新扫描。发送成功但确认丢失时，消息仍可能再次发布，因此消费端必须允许重复投递。
+当前消息类型为 `order.paid`，routing key 为 `order.paid`，exchange 为 `order.exchange`，message ID 形如 `order.paid:<orderId>`。`OrderPaidMessage` 包含 `messageId`、`orderId`、`userId`、`merchantId` 和 `paidAt`。`MessageProducer` 的类型注册表包含 `order.created -> OrderMessage` 和 `order.paid -> OrderPaidMessage`。
 
-`OrderCreatedConsumer` 监听 `order.created.queue`。监听器使用手动 ACK，prefetch 为 1。共享消费处理器先通过 `mq_queue.queue_name` 查出队列 ID，再在同一个数据库事务内插入 Inbox 去重记录并调用业务处理器。`(queue_id, message_id)` 唯一约束用于判断重复消息。重复记录视为已处理并 ACK。业务处理成功后 ACK，`NonRetryableException` 会拒绝且不重入，锁等待失败及其他可重试错误会拒绝并重入。错误类型和 Quorum Queue 的投递上限共同决定消息最终是否进入死信队列。
+`OutboxDispatcher` 首次扫描前和每轮结束后默认等待 5 秒，每轮最多查询 100 条到期记录。`outbox.dispatch.interval-ms` 可覆盖此间隔。发布使用 correlated publisher confirms，等待确认最多 10 秒，并启用 mandatory returns 检测不可路由消息。只有收到 ACK 且消息没有被退回时，才把 outbox 记录标为完成。发送前会先独立提交认领状态和下次重试时间，避免多实例同时领取同一条记录。调度器首次认领时将下次尝试时间推迟 60 秒，后续退避依次为 120、240 秒，最长 300 秒。
 
-当前 `OrderMessageService.processOrder` 仅记录订单 ID 日志，尚未执行额外的订单业务副作用。
+`OrderPaidConsumer` 监听 `order.paid.queue`。监听器使用手动 ACK，prefetch 为 1。共享消费处理器先通过 `mq_queue.queue_name` 查出队列 ID，再在同一个数据库事务内插入 Inbox 去重记录并调用 `OrderMessageService.notifyMerchantNewOrder`。该方法按消息中的 `merchantId` 调用 `MerchantSseService.notifyNewOrder` 推送 `NEW_ORDER` 刷新事件。当前没有站内通知表或其他持久化副作用，SSE 发送失败由 `MerchantSseService` 记录并吞掉，消费仍按成功处理并 ACK；重复投递由 `(queue_id, message_id)` 唯一约束去重，重复记录视为已处理并 ACK。`NonRetryableException` 会拒绝且不重入，锁等待失败及其他可重试错误会拒绝并重入，错误类型和 Quorum Queue 的投递上限共同决定消息最终是否进入死信队列。
+
+虽然入队、发布和消费都有 Outbox/Inbox 记录，端到端仍只保证尽力提醒：SSE 连接是单进程内存连接，页面未收到或未刷新时仍依赖前端重新打开/重连后的 `/merchant/orders/unseen` 补查与展示后 ACK，见 [商家新订单提醒与 NEW 标记 ACK 决策](商家新订单提醒与NEW标记ACK决策.md)。
+
+### `order.created`：createOrder 无用遗留
+
+早期在 `OrderTransactionExecutor.executeOrderCreation` 中写入 `order.created` 消息，并由 `OrderCreatedConsumer` / `OrderMessageService.processOrder` 消费，处理逻辑只记录订单 ID 日志，没有产生实际业务任务。现在订单创建事务已不再写入该消息，消费者已删除，`order.created.queue` 没有消费者。`OrderMessage`、`ORDER_CREATED_MESSAGE_TYPE` / `ORDER_ROUTING_KEY` / `ORDER_QUEUE`、`OrderEventProducer.enqueueOrderCreated` 与 `MessageProducer` 中的类型注册仍被保留编译，但当前没有任何调用方；队列与迁移也保留在配置和数据库中。这些内容只是保留保存，不产生实际任务；该设计源于初期没有决定好锁（并发控制）方案时的过渡安排，当前下单链路不依赖它，也不应把它理解为可用的事件通知。
 
 ## 数据库消息记录
 
-`mq_queue` 是队列名称到 Inbox 队列 ID 的映射表，`queue_name` 有唯一约束。应用启动时由 Flyway 注册 `order.created.queue`。如果队列已经登记，迁移会保留其原有 ID，已有 Inbox 记录仍可按该 ID 去重。若该映射缺失，共享消费者无法取得 `queue_id`，会拒绝消息且不重入，消息将进入死信路径。[队列注册迁移](../src/main/resources/db/migration/V20261210__register_order_created_queue.sql)
+`mq_queue` 是队列名称到 Inbox 队列 ID 的映射表，`queue_name` 有唯一约束。应用启动时由 Flyway 注册以下队列：
+
+- `order.paid.queue`：[V20261216 队列注册迁移](../src/main/resources/db/migration/V20261216__register_order_paid_queue.sql)，在 `deploy/migrations` 有同名镜像。
+- `order.created.queue`：[V20261210 历史迁移](../src/main/resources/db/migration/V20261210__register_order_created_queue.sql)，仅为无用遗留保留。
+
+如果队列已经登记，迁移会保留其原有 ID，已有 Inbox 记录仍可按该 ID 去重。若该映射缺失，共享消费者无法取得 `queue_id`，会拒绝消息且不重入，消息将进入死信路径。
 
 `mq_outbox` 以 `message_id` 唯一约束保证事件 ID 不重复，并保存交换机、routing key、消息类型、JSON payload、完成状态和重试调度字段。已完成记录当前没有定期清理任务。
 
@@ -54,6 +72,7 @@ flowchart LR
 RabbitMQ 连接通过 `RABBITMQ_HOST`、`RABBITMQ_PORT`、`RABBITMQ_USERNAME`、`RABBITMQ_PASSWORD` 配置。`RABBITMQ_VIRTUAL_HOST` 未设置时使用 `/`。发布确认、mandatory returns、手动 ACK 和 prefetch 也集中在应用配置中。[application.yaml](../src/main/resources/application.yaml)
 
 - 拓扑与队列策略见 [OrderRabbitMQConfig.java](../src/main/java/org/example/takeout/Order/messaging/config/OrderRabbitMQConfig.java)
-- 订单事务与事件写入见 [OrderTransactionExecutor.java](../src/main/java/org/example/takeout/Order/Service/OrderTransactionExecutor.java)、[OrderEventProducer.java](../src/main/java/org/example/takeout/Order/messaging/producer/OrderEventProducer.java)
+- 支付事件写入与生产者见 [OrderService.java](../src/main/java/org/example/takeout/Order/Service/OrderService.java)、[OrderEventProducer.java](../src/main/java/org/example/takeout/Order/messaging/producer/OrderEventProducer.java)
+- 消息类型见 [OrderPaidMessage.java](../src/main/java/org/example/takeout/Order/messaging/message/OrderPaidMessage.java)、[OrderMessage.java](../src/main/java/org/example/takeout/Order/messaging/message/OrderMessage.java)（历史遗留）
 - Outbox 发布和调度见 [MessageProducer.java](../src/main/java/org/example/takeout/infrastructure/messaging/productor/MessageProducer.java)、[OutboxDispatcher.java](../src/main/java/org/example/takeout/infrastructure/messaging/outbox/OutboxDispatcher.java)
-- 消费、去重与清理见 [OrderCreatedConsumer.java](../src/main/java/org/example/takeout/Order/messaging/consumer/OrderCreatedConsumer.java)、[MessageConsumerHandler.java](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/MessageConsumerHandler.java)、[InboxConsumeService.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxConsumeService.java)、[InboxCleanupScheduler.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxCleanupScheduler.java)
+- 消费、去重与清理见 [OrderPaidConsumer.java](../src/main/java/org/example/takeout/Order/messaging/consumer/OrderPaidConsumer.java)、[OrderMessageService.java](../src/main/java/org/example/takeout/Order/messaging/consumer/OrderMessageService.java)、[MessageConsumerHandler.java](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/MessageConsumerHandler.java)、[InboxConsumeService.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxConsumeService.java)、[InboxCleanupScheduler.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxCleanupScheduler.java)

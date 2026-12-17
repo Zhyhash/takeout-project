@@ -2,7 +2,6 @@ package org.example.takeout.infrastructure.messaging.deadletter;
 
 import lombok.RequiredArgsConstructor;
 import org.jspecify.annotations.Nullable;
-import org.springdoc.core.providers.ObjectMapperProvider;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.stereotype.Service;
