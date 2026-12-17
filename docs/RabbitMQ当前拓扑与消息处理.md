@@ -1,6 +1,6 @@
 # RabbitMQ 当前拓扑与消息处理
 
-2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，2026-12-16 更新为 `order.paid` 支付成功通知链路；方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
+2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，2026-12-16 更新为 `order.paid` 支付成功通知链路，2026-12-17 补充死信重放最多 3 次与 `REVIEW` 状态流向；方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
 
 > **必要性说明（2026-12-16）**：本次把支付成功后的商家 SSE 提醒改走 MQ 并不必要，主要是为了使用 MQ 而额外接入（为用而用）。原有“支付事务提交后异步执行 SSE 通知”的执行方式已经足够完成原有的推送消息，无需 MQ。引入 Outbox、队列、消费者和 Inbox 后链路更长、组件更多，而且 SSE 仍然不是可靠送达保证。
 
@@ -32,7 +32,7 @@ flowchart LR
 
 两个业务队列都配置了 `x-delayed-retry-type=failed`、重试延迟下限 10 秒、上限 60 秒和 `x-delivery-limit=3`。达到投递上限后，消息按死信交换机和 routing key 转入 `order.dead.queue`。
 
-`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`，方法正常返回后 ACK。`RecoveryScheduler` 按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)重放到原队列，匹配到该队列的 Inbox 记录后清理失败信息。
+`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`（初始 `PENDING`、`retry_count=0`），方法正常返回后 ACK。`RecoveryScheduler` 按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)重放到原队列，仅认领 `PENDING` 且 `retry_count < 3` 的到期记录；重放成功并匹配到该队列的 Inbox 记录后改为 `REPLAYED` 并清理失败信息。发布失败或重放后消费再次失败时，第 1、2 次失败写回 `PENDING` 按策略退避，第 3 次失败改为 `REVIEW` 并清空 `next_retry_time`，保留等待人工审核，不再自动重放。`mq_dead_letter.status` 当前取值为 `PENDING/REPLAYING/REPLAYED/REVIEW`，已去掉 `DISCARDED`。
 
 ## 生产与消费
 

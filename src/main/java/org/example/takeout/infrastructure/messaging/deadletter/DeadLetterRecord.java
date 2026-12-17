@@ -38,7 +38,7 @@ public class DeadLetterRecord {
     /** x-death 等 broker 元数据，JSON 文本，可能为空 */
     private String brokerMetadata;
 
-    /** 处理状态：PENDING / REPLAYING / REPLAYED / DISCARDED */
+    /** 处理状态：PENDING / REPLAYING / REPLAYED / REVIEW（需要人工审核） */
     private String status;
 
     private Integer retryCount;

@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntFunction;
 
 @Slf4j
 @Service
@@ -24,6 +25,7 @@ import java.util.concurrent.TimeoutException;
 public class DeadLetterRecordService {
 
     static final String REPLAY_ATTEMPT_HEADER = "replay-attempt";
+    private static final int MAX_REPLAY_ATTEMPTS = 3;
 
     private final DeadLetterRecordMapper deadLetterRecordMapper;
     private final MessageFailureMapper messageFailureMapper;
@@ -60,15 +62,25 @@ public class DeadLetterRecordService {
             // 为了处理重放后再次消费失败的情况，额外设计的状态转换。
             // 只有本轮重放重新进入 DLQ 才能安排下一次，重复投递的旧死信不能重置进度。
             Integer attempt = record.getRetryCount();
-            if (attempt == null || !attempt.equals(existing.getRetryCount()) || !"REPLAYING".equals(existing.getStatus())) {
+            if (attempt == null || !attempt.equals(existing.getRetryCount()) ||
+                    !"REPLAYING".equals(existing.getStatus())) {
                 return;
             }
-            String reason = messageFailureMapper.
-                    selectFailureReason(record.getSourceQueue(),
-                            record.getMessageId());
-            deadLetterRecordMapper.rescheduleReplay(existing.getId(), attempt,
-                    ReplayPolicy.nextDelaySeconds(reason, attempt));
+            rescheduleOrMarkReview(existing.getId(), attempt, currentAttempt ->
+                    ReplayPolicy.nextDelaySeconds(
+                            messageFailureMapper.selectFailureReason(
+                                    record.getSourceQueue(),
+                                    record.getMessageId()),
+                            currentAttempt));
         }
+    }
+
+    private void rescheduleOrMarkReview(long id, int attempt, IntFunction<Integer> delaySeconds) {
+        if (attempt >= MAX_REPLAY_ATTEMPTS) {
+            deadLetterRecordMapper.updateStatusToReview(id, attempt);
+            return;
+        }
+        deadLetterRecordMapper.rescheduleReplay(id, attempt, delaySeconds.apply(attempt));
     }
 
     // 单条认领和发布确认在同一事务内，确认前进程中断会回滚认领。重复投递由 Inbox 去重。
@@ -88,7 +100,7 @@ public class DeadLetterRecordService {
         } catch (ExecutionException | TimeoutException | RuntimeException e) {
             log.warn("死信重放发布失败，queue={}, messageId={}", record.getSourceQueue(), record.getMessageId(), e);
         }
-        deadLetterRecordMapper.rescheduleReplay(record.getId(), attempt, policy.delaySeconds(attempt));
+        rescheduleOrMarkReview(record.getId(), attempt, policy::delaySeconds);
     }
 
     //重新投递消息

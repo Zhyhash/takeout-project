@@ -44,7 +44,7 @@ public class MessageConsumerHandler {
             Long queueId = queueService.selectByQueueName(consumerQueue);
 
             if (queueId == null || queueId <= 0) {
-                requeue = false;
+                throw new NonRetryableException("消息对应的队列不存在或未注册，queue=" + consumerQueue);
             } else {
                 ack = tryConsume(message, queueId, processor);
                 requeue = !ack;

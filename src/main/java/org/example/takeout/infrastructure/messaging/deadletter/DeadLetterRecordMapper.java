@@ -38,6 +38,7 @@ public interface DeadLetterRecordMapper extends BaseMapper<DeadLetterRecord> {
             LEFT JOIN mq_message_failure f
               ON f.source_queue = d.source_queue AND f.message_id = d.message_id
             WHERE d.status = 'PENDING'
+              AND d.retry_count &lt; 3
               AND (f.exception_type IS NULL OR f.exception_type != #{nonRetryableType})
               AND COALESCE(f.failure_reason, 'UNKNOWN') IN
               <foreach collection="reasons" item="reason" open="(" separator="," close=")">
@@ -69,6 +70,13 @@ public interface DeadLetterRecordMapper extends BaseMapper<DeadLetterRecord> {
             """)
     int rescheduleReplay(@Param("id") long id, @Param("attempt") int attempt,
                          @Param("delaySeconds") Integer delaySeconds);
+
+    @Update("""
+            UPDATE mq_dead_letter
+            SET status = 'REVIEW', next_retry_time = NULL
+            WHERE id = #{id} AND status = 'REPLAYING' AND retry_count = #{attempt}
+            """)
+    int updateStatusToReview(@Param("id") long id, @Param("attempt") int attempt);
 
     // Inbox 与业务在同一事务提交，记录存在即表示该队列已消费成功。
     @Select("""

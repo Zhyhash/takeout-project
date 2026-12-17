@@ -191,6 +191,41 @@ class RecoverySchedulerTest {
                 .containsExactly(60, 120, 240, 480, 600, 600);
     }
 
+    @Test
+    void exhaustedReplayIsMarkedForReviewOnPublishFailure() {
+        pending("exhausted", "UNKNOWN", 80);
+        jdbc.update("UPDATE mq_dead_letter SET retry_count = 2 WHERE message_id = 'exhausted'");
+        doAnswer(call -> {
+            throw new IllegalStateException("broker unavailable");
+        }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        scheduler.replayPendingDeadLetters();
+
+        DeadLetterRecord record = record("exhausted");
+        assertThat(record.getStatus()).isEqualTo("REVIEW");
+        assertThat(record.getRetryCount()).isEqualTo(3);
+        assertThat(record.getNextRetryTime()).isNull();
+        verify(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+    }
+
+    @Test
+    void exhaustedReplayIsMarkedForReviewWhenReturnedToDeadLetterQueue() {
+        pending("exhausted", "UNKNOWN", 80);
+        jdbc.update("UPDATE mq_dead_letter SET status = 'REPLAYING', retry_count = 3 WHERE message_id = 'exhausted'");
+        DeadLetterRecord redelivered = new DeadLetterRecord();
+        redelivered.setMessageId("exhausted");
+        redelivered.setSourceQueue(QUEUE);
+        redelivered.setPayload(BODY);
+        redelivered.setRetryCount(3);
+
+        service.saveIfAbsent(redelivered);
+
+        DeadLetterRecord record = record("exhausted");
+        assertThat(record.getStatus()).isEqualTo("REVIEW");
+        assertThat(record.getRetryCount()).isEqualTo(3);
+        assertThat(record.getNextRetryTime()).isNull();
+    }
+
     private void pending(String id, String reason, int age) {
         jdbc.update("""
                 INSERT INTO mq_dead_letter(message_id,source_queue,payload,create_time)

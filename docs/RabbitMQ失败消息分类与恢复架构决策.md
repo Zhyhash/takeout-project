@@ -8,17 +8,46 @@
 
 ## 一、DLQ 处理端如何判断消息能否继续执行
 
-[RecoveryScheduler](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/Scheduler/RecoveryScheduler.java) 每轮结束 10 秒后再次扫描。每个白名单最多取 100 条到期的 `PENDING` 记录，按来源队列和消息 ID 关联 `mq_message_failure`。缺少记录时按 `UNKNOWN` 处理。具体分类见 [ReplayPolicy](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/ReplayPolicy.java)。
+[RecoveryScheduler](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/Scheduler/RecoveryScheduler.java) 每轮结束 10 秒后再次扫描。每个白名单最多取 100 条到期的 `PENDING` 记录，按来源队列和消息 ID 关联 `mq_message_failure`。缺少记录时按 `UNKNOWN` 处理。只选取 `retry_count < 3` 的记录，最多重放 3 次。具体分类见 [ReplayPolicy](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/ReplayPolicy.java)。
 
-| 重放策略 | 失败分类 | 依次等待 |
+| 重放策略 | 失败分类 | 3 次重放内依次等待 |
 | --- | --- | --- |
-| 快速 | `DATABASE_TIMEOUT`，包括锁竞争 | 10、20、40、60 秒，之后每次 60 秒 |
-| 慢速 | `DATABASE_UNAVAILABLE`、`REDIS_UNAVAILABLE`、`REDIS_OPERATION_ERROR`、`EXTERNAL_SERVICE_UNAVAILABLE`、`FILE_STORAGE_ERROR`、`UNKNOWN` | 1、2、4、8、10 分钟，之后每次 10 分钟 |
+| 快速 | `DATABASE_TIMEOUT`，包括锁竞争 | 10、20、40 秒（第 3 次失败转 `REVIEW`） |
+| 慢速 | `DATABASE_UNAVAILABLE`、`REDIS_UNAVAILABLE`、`REDIS_OPERATION_ERROR`、`EXTERNAL_SERVICE_UNAVAILABLE`、`FILE_STORAGE_ERROR`、`UNKNOWN` | 60、120、240 秒（第 3 次失败转 `REVIEW`） |
 | 留待排查 | 其他分类、`NonRetryableException`，包括历史上被归为 `UNKNOWN` 的该异常 | 不自动重放 |
 
-首次等待从死信收集时间开始。任务按状态和重试次数认领，使用默认交换机将原始消息体和消息 ID 发到原队列。每条消息单独开启事务，等待发布确认最多 10 秒。收到 ACK 且未被退回后，记录保持 `REPLAYING`。发布失败会回到 `PENDING`，下次尝试时间写入数据库。确认丢失或事务提交失败可能造成重复投递，消费端依靠 Inbox 去重。
+首次等待从死信收集时间开始。任务按状态和重试次数认领，使用默认交换机将原始消息体和消息 ID 发到原队列。每条消息单独开启事务，等待发布确认最多 10 秒。收到 ACK 且未被退回后，记录保持 `REPLAYING`。发布失败会回到 `PENDING`，下次尝试时间写入数据库；若失败时已达到第 3 次重放，则转为 `REVIEW`。确认丢失或事务提交失败可能造成重复投递，消费端依靠 Inbox 去重。
 
 清理任务每轮结束 60 秒后再次扫描。通过 `mq_queue` 将来源队列名映射为队列 ID，按队列 ID 和消息 ID 匹配已提交的 Inbox 记录。匹配成功后，同一事务内把 `REPLAYING` 改为 `REPLAYED` 并删除对应失败记录。单条清理失败会回滚，下轮继续尝试。
+
+### 死信记录状态与重放完整流转（2026-12-17）
+
+`mq_dead_letter.status` 当前有四种取值：`PENDING`、`REPLAYING`、`REPLAYED`、`REVIEW`（需要人工审核），不再使用 `DISCARDED`。
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: 首次收集（retry_count=0）
+    PENDING --> REPLAYING: 认领重放（retry_count+1，仅 retry_count<3）
+    REPLAYING --> PENDING: 第 1 或第 2 次重放失败，写入 next_retry_time
+    REPLAYING --> REVIEW: 第 3 次重放失败，next_retry_time 置空
+    REPLAYING --> REPLAYED: 清理任务匹配到 Inbox 记录
+    REPLAYED --> [*]
+    REVIEW --> [*]
+```
+
+完整路径：
+
+1. **业务消费失败**：`MessageConsumerHandler` 记录 `mq_message_failure` 后，按异常类型选择拒绝并重入或拒绝且不重入。Quorum Queue 自身使用 `x-delivery-limit=3` 和延迟重试，达到投递上限或不可重入的消息经 `dead.exchange` 路由到 `order.dead.queue`。这个队列投递上限与死信收集后的手动重放次数是两套独立计数。
+2. **死信收集**：`DeadLetterListener` 调用 `saveIfAbsent` 首次插入 `mq_dead_letter`，状态由数据库默认值设为 `PENDING`、`retry_count=0`，正常返回后 ACK 死信消息。若本条消息是重放消息，收集器会把消息头 `replay-attempt` 写入 `retryCount`，供后续去重和进度校验使用。
+3. **到期筛选**：`RecoveryScheduler` 按 `FAST` / `SLOW` 策略分别查询 `status='PENDING'`、`retry_count < 3`、失败分类命中该策略白名单、且到期时间 `<=` 当前时间的记录。首次到期时间按收集时间加策略初始等待（FAST 10 秒、SLOW 60 秒）计算；后续使用数据库中的 `next_retry_time`。
+4. **认领并发布**：`replay()` 在同一事务内执行 `claimReplay`，以 `status='PENDING' AND retry_count=读取值` 为条件将状态改为 `REPLAYING`、`retry_count = retry_count + 1`、清空 `next_retry_time`，然后以默认交换机直投原队列，带 `messageId` 和 `replay-attempt=<本次次数>` 消息头并等待发布确认。无确认、NACK、退回或发送异常都视为本次重放失败。
+5. **重放失败分流**：两条失败路径统一进入 `rescheduleOrMarkReview`：
+   - **发布失败**：`replay()` 捕获异常后处理；此时 `attempt` 已经是本次认领后的 `retry_count`。
+   - **发布成功但消费再次失败**：消息重新进入死信队列，`saveIfAbsent` 按 `(source_queue, message_id)` 发现重复记录；只有 `retry_count` 与本次 `replay-attempt` 相等、原状态为 `REPLAYING` 且消息体一致时，才认为它是本轮重放的返回；旧死信的重复投递不会改写进度。
+   - 若本次次数为 1 或 2：写回 `PENDING`，`next_retry_time = 当前时间 + 该策略对应当前次数的退避`，等待下一次认领。
+   - 若本次次数达到 3：通过 `updateStatusToReview` 改为 `REVIEW` 并清空 `next_retry_time`，不再自动重放，等待人工审核。更新带 `status='REPLAYING' AND retry_count=attempt` 条件，避免并发清理或重复投递覆盖已变更状态。
+6. **重放成功**：发布成功且记录保持 `REPLAYING`；业务消费成功并在同一事务提交 Inbox 后，清理任务每 60 秒扫描一次，对匹配 Inbox 的 `REPLAYING` 记录将其改为 `REPLAYED` 并删除对应 `mq_message_failure`。
+7. **当前边界**：失败分类不在任何策略白名单内或为 `NonRetryableException` 时不会自动重放；`REVIEW` 目前仅落库标记，尚未提供人工审核、重投或处置接口。重放次数上限为 3，因此实际只会用到 `FAST` 的 10、20、40 秒和 `SLOW` 的 60、120、240 秒退避，策略中更长的退避档位不再会到达。
 
 ## 二、扩展方向：一次故障只分类一次
 
@@ -77,7 +106,7 @@ flowchart TD
 - [业务消费处理器](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/MessageConsumerHandler.java) 决定 ACK、拒绝并重入或拒绝且不重入。[订单队列配置](../src/main/java/org/example/takeout/Order/messaging/config/OrderRabbitMQConfig.java) 将死信经 `dead.exchange` 按 `order.dead` 路由到 `order.dead.queue`。“统一”指订单创建链路中各类失败共用入口。
 - [收集器](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterCollector.java) 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。[死信监听器](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterListener.java) 在[死信表](../src/main/resources/db/migration/V20261213__create_mq_dead_letter.sql)保存方法正常返回后才 ACK。这个 ACK 只确认收集完成，不能据此认定业务执行成功或消息可以重放。
 
-[保存逻辑](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterRecordService.java)按原始队列和消息 ID 去重，并核对消息体。重放消息再次进入 DLQ 时，只有 `replay-attempt` 消息头与当前 `REPLAYING` 记录的重试次数一致，才能将记录改回 `PENDING`，按最新分类安排下一次重放。
+[保存逻辑](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterRecordService.java)按原始队列和消息 ID 去重，并核对消息体。重放消息再次进入 DLQ 时，只有 `replay-attempt` 消息头与当前 `REPLAYING` 记录的重试次数一致，才能安排下一次重放：未达到 3 次时改回 `PENDING` 并按最新分类写入下次时间，达到第 3 次时改为 `REVIEW` 并清空下次时间。发布失败也遵循同一套 1 至 3 次上限与转 `REVIEW` 规则。
 
 后续可根据两类信号评估是否调整方案。
 
