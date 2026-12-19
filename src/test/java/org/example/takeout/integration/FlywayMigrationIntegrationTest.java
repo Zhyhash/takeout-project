@@ -10,6 +10,7 @@ import org.example.takeout.Order.messaging.message.OrderMessage;
 import org.example.takeout.Rider.DTO.RiderLoginDTO;
 import org.example.takeout.User.DTO.LoginDTO;
 import org.example.takeout.infrastructure.messaging.deadletter.DeadLetterRecordMapper;
+import org.example.takeout.infrastructure.messaging.deadletter.PublishRetryPolicy;
 import org.example.takeout.infrastructure.messaging.deadletter.ReplayPolicy;
 import org.example.takeout.infrastructure.messaging.exception.NonRetryableException;
 import org.example.takeout.infrastructure.messaging.inbox.InboxMapper;
@@ -152,7 +153,9 @@ class FlywayMigrationIntegrationTest {
                     VALUES ('old', 'order.created.queue', 'order.exchange', 'order.created', '{}',
                             CURRENT_TIMESTAMP - INTERVAL 2 MINUTE)
                     """);
-            Flyway migration = database.flyway("20261215", false, "1");
+            assertThat(database.flyway("20261215", false, "1").migrate().migrationsExecuted).isOne();
+            database.flyway("20261216", false, "1").migrate();
+            Flyway migration = database.flyway("20261219", false, "1");
             assertThat(migration.migrate().migrationsExecuted).isOne();
             var dataSource = new DriverManagerDataSource(database.schemaUrl, database.user, database.password);
             var mybatis = new MybatisPlusConfig();
@@ -162,14 +165,16 @@ class FlywayMigrationIntegrationTest {
             var due = mapper.selectDueReplays(ReplayPolicy.SLOW.getReasons(), 60, NonRetryableException.class.getName(), 10);
             assertThat(due).hasSize(1);
             assertThat(due.get(0).getRetryCount()).isZero();
-            long id = due.get(0).getId();
+            var record = due.get(0);
+            assertThat(record.getPublishAttemptCount()).isZero();
+            assertThat(database.scalar("SELECT publish_attempt_count FROM mq_dead_letter")).isEqualTo("0");
 
             var workers = Executors.newFixedThreadPool(2);
             try {
                 var barrier = new CyclicBarrier(2);
                 java.util.concurrent.Callable<Integer> claim = () -> {
                     barrier.await(5, TimeUnit.SECONDS);
-                    return mapper.claimReplay(id, 0);
+                        return mapper.claimReplay(record, PublishRetryPolicy.delaySeconds(record.getPublishAttemptCount()));
                 };
                 var first = workers.submit(claim);
                 var second = workers.submit(claim);
@@ -178,8 +183,11 @@ class FlywayMigrationIntegrationTest {
             } finally {
                 workers.shutdownNow();
             }
-            assertThat(mapper.rescheduleReplay(id, 1, 120)).isOne();
-            assertThat(mapper.claimReplay(id, 1)).isZero();
+            assertThat(database.scalar("SELECT publish_attempt_count FROM mq_dead_letter")).isEqualTo("1");
+            assertThat(mapper.rescheduleReplay(record.getId(), 1, 120)).isOne();
+            var nextRound = mapper.selectBySourceQueueAndMessageId("order.created.queue", "old");
+            assertThat(nextRound.getPublishAttemptCount()).isZero();
+            assertThat(mapper.claimReplay(nextRound, PublishRetryPolicy.delaySeconds(nextRound.getPublishAttemptCount()))).isZero();
             assertThat(database.scalar("SELECT retry_count FROM mq_dead_letter WHERE status='PENDING'")).isEqualTo("1");
             assertThat(migration.migrate().migrationsExecuted).isZero();
         }

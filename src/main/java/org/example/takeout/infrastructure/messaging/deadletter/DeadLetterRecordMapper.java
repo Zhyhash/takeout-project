@@ -33,7 +33,7 @@ public interface DeadLetterRecordMapper extends BaseMapper<DeadLetterRecord> {
 
     @Select("""
             <script>
-            SELECT d.id, d.message_id, d.source_queue, d.payload, d.retry_count
+            SELECT d.id, d.message_id, d.source_queue, d.payload, d.retry_count, d.publish_attempt_count
             FROM mq_dead_letter d
             LEFT JOIN mq_message_failure f
               ON f.source_queue = d.source_queue AND f.message_id = d.message_id
@@ -55,36 +55,103 @@ public interface DeadLetterRecordMapper extends BaseMapper<DeadLetterRecord> {
                                             @Param("nonRetryableType") String nonRetryableType,
                                             @Param("limit") int limit);
 
+    // 发布确认丢失时，消息可能已经消费成功，等待清理任务处理这些记录。
+    // 补发不设次数上限，达到告警次数后由告警任务聚合输出。
+    @Select("""
+            SELECT d.id, d.message_id, d.source_queue, d.payload, d.retry_count, d.publish_attempt_count
+            FROM mq_dead_letter d
+            WHERE d.status = 'REPLAYING'
+              AND d.next_retry_time IS NOT NULL
+              AND d.next_retry_time <= CURRENT_TIMESTAMP(6)
+              AND NOT EXISTS (
+                  SELECT 1 FROM mq_queue q
+                  JOIN mq_inbox i ON i.queue_id = q.id
+                  WHERE q.queue_name = d.source_queue AND i.message_id = d.message_id
+              )
+            ORDER BY d.next_retry_time, d.id
+            LIMIT #{limit}
+            """)
+    List<DeadLetterRecord> selectDueUnconfirmedReplays(@Param("limit") int limit);
+
+    // 达到告警次数仍在补发的记录按来源队列聚合，供定时告警任务输出。
+    // 补发的副本可能已经消费成功、只是清理任务尚未处理，匹配到 Inbox 的记录不告警。
+    @Select("""
+            SELECT d.source_queue,
+                   COUNT(*) AS failure_count,
+                   MAX(d.publish_attempt_count) AS max_attempts
+            FROM mq_dead_letter d
+            WHERE d.status = 'REPLAYING'
+              AND d.publish_attempt_count >= #{minPublishAttempts}
+              AND d.next_retry_time IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM mq_queue q
+                  JOIN mq_inbox i ON i.queue_id = q.id
+                  WHERE q.queue_name = d.source_queue AND i.message_id = d.message_id
+              )
+            GROUP BY d.source_queue
+            ORDER BY d.source_queue
+            """)
+    List<PublishFailureAlert> selectPublishFailureAlerts(@Param("minPublishAttempts") int minPublishAttempts);
+
+    // 首次发布和补发都要原子地推迟下一次补发时间，防止多个实例重复认领。
     @Update("""
             UPDATE mq_dead_letter
-            SET status = 'REPLAYING', retry_count = retry_count + 1, next_retry_time = NULL
-            WHERE id = #{id} AND status = 'PENDING' AND retry_count = #{retryCount}
-              AND (next_retry_time IS NULL OR next_retry_time <= CURRENT_TIMESTAMP(6))
+            SET status = 'REPLAYING',
+                publish_attempt_count = publish_attempt_count + 1,
+                next_retry_time = TIMESTAMPADD(SECOND, #{delaySeconds}, CURRENT_TIMESTAMP(6))
+            WHERE id = #{record.id} AND retry_count = #{record.retryCount}
+              AND publish_attempt_count = #{record.publishAttemptCount}
+              AND (
+                  (status = 'PENDING' AND retry_count < 3
+                      AND (next_retry_time IS NULL OR next_retry_time <= CURRENT_TIMESTAMP(6)))
+                  OR (status = 'REPLAYING' AND next_retry_time <= CURRENT_TIMESTAMP(6))
+              )
             """)
-    int claimReplay(@Param("id") long id, @Param("retryCount") int retryCount);
+    int claimReplay(@Param("record") DeadLetterRecord record,
+                    @Param("delaySeconds") int delaySeconds);
 
     @Update("""
             UPDATE mq_dead_letter
-            SET status = 'PENDING', next_retry_time = TIMESTAMPADD(SECOND, #{delaySeconds}, CURRENT_TIMESTAMP(6))
-            WHERE id = #{id} AND status = 'REPLAYING' AND retry_count = #{attempt}
+            SET publish_attempt_count = 0, next_retry_time = NULL
+            WHERE id = #{id} AND status = 'REPLAYING' AND retry_count = #{retryCount}
+            """)
+    int clearReplayRetryTime(@Param("id") long id, @Param("retryCount") int retryCount);
+
+    @Update("""
+            UPDATE mq_dead_letter
+            SET status = 'PENDING',
+                retry_count = #{attempt},
+                publish_attempt_count = 0,
+                next_retry_time = TIMESTAMPADD(
+                    SECOND, #{delaySeconds}, CURRENT_TIMESTAMP(6)
+                )
+            WHERE id = #{id}
+            AND status = 'REPLAYING'
+            AND retry_count = #{attempt} - 1
             """)
     int rescheduleReplay(@Param("id") long id, @Param("attempt") int attempt,
                          @Param("delaySeconds") Integer delaySeconds);
 
     @Update("""
             UPDATE mq_dead_letter
-            SET status = 'REVIEW', next_retry_time = NULL
-            WHERE id = #{id} AND status = 'REPLAYING' AND retry_count = #{attempt}
+              SET status = 'REVIEW',
+                  retry_count = #{attempt},
+                  publish_attempt_count = 0,
+                  next_retry_time = NULL
+              WHERE id = #{id}
+                AND status = 'REPLAYING'
+                AND retry_count = #{attempt} - 1
             """)
     int updateStatusToReview(@Param("id") long id, @Param("attempt") int attempt);
 
     // Inbox 与业务在同一事务提交，记录存在即表示该队列已消费成功。
+    // 补发留下的重复副本可能在本轮转 REVIEW 后才消费成功，待重放的 PENDING 也无需再投递。
     @Select("""
             SELECT d.id, d.source_queue, d.message_id
             FROM mq_dead_letter d
             JOIN mq_queue q ON q.queue_name = d.source_queue
             JOIN mq_inbox i ON i.queue_id = q.id AND i.message_id = d.message_id
-            WHERE d.status = 'REPLAYING' AND d.id > #{afterId}
+            WHERE d.status IN ('PENDING', 'REPLAYING', 'REVIEW') AND d.id > #{afterId}
             ORDER BY d.id
             LIMIT #{limit}
             """)
@@ -93,10 +160,10 @@ public interface DeadLetterRecordMapper extends BaseMapper<DeadLetterRecord> {
 
     @Update("""
             UPDATE mq_dead_letter
-            SET status = 'REPLAYED'
+            SET status = 'REPLAYED', publish_attempt_count = 0, next_retry_time = NULL
             WHERE source_queue = #{sourceQueue}
               AND message_id = #{messageId}
-              AND status = 'REPLAYING'
+              AND status IN ('PENDING', 'REPLAYING', 'REVIEW')
             """)
     int updateStatusToFinish(@Param("sourceQueue") String sourceQueue,
                              @Param("messageId") String messageId);

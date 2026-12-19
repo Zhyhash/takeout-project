@@ -1,5 +1,9 @@
 package org.example.takeout.infrastructure.messaging.consumer.Scheduler;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.apache.ibatis.annotations.Mapper;
 import org.example.takeout.Config.MybatisPlusConfig;
 import org.example.takeout.infrastructure.messaging.consumer.failure.MessageFailureMapper;
@@ -8,6 +12,7 @@ import org.example.takeout.infrastructure.messaging.exception.NonRetryableExcept
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mybatis.spring.annotation.MapperScan;
+import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.ReturnedMessage;
@@ -27,6 +32,10 @@ import tools.jackson.databind.json.JsonMapper;
 import javax.sql.DataSource;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -53,7 +62,8 @@ class RecoverySchedulerTest {
                     id BIGINT AUTO_INCREMENT PRIMARY KEY, message_id VARCHAR(64), source_queue VARCHAR(128),
                     `exchange` VARCHAR(128), routing_key VARCHAR(128), broker_metadata VARCHAR(4096),
                     payload BLOB, status VARCHAR(16) DEFAULT 'PENDING', create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    retry_count INT DEFAULT 0, next_retry_time TIMESTAMP, UNIQUE(source_queue, message_id))
+                    retry_count INT DEFAULT 0, next_retry_time TIMESTAMP, publish_attempt_count INT NOT NULL DEFAULT 0,
+                    UNIQUE(source_queue, message_id))
                 """);
         jdbc.execute("""
                 CREATE TABLE mq_message_failure (
@@ -117,7 +127,7 @@ class RecoverySchedulerTest {
         service.saveIfAbsent(collector.collect(message));
         assertThat(record("a").getStatus()).isEqualTo("PENDING");
         assertThat(secondsUntilRetry("a")).isBetween(18, 20);
-        service.replay(stale, ReplayPolicy.FAST);
+        service.replay(stale);
         scheduler.replayPendingDeadLetters();
         verifyNoMoreInteractions(rabbit);
 
@@ -125,11 +135,12 @@ class RecoverySchedulerTest {
         scheduler.replayPendingDeadLetters();
         service.saveIfAbsent(collector.collect(message));
         assertThat(record("a").getStatus()).isEqualTo("REPLAYING");
-        assertThat(record("a").getRetryCount()).isEqualTo(2);
+        assertThat(record("a").getRetryCount()).isEqualTo(1);
+        assertThat(record("a").getNextRetryTime()).isNull();
     }
 
     @Test
-    void negativeConfirmAndUnroutableAndSendFailureBackOffWithoutStoppingBatch() {
+    void onlyConfirmedAndRoutedPublishesClearTheRetryTime() {
         pending("nack", "UNKNOWN", 80);
         pending("returned", "UNKNOWN", 80);
         pending("failed", "UNKNOWN", 80);
@@ -149,12 +160,81 @@ class RecoverySchedulerTest {
         }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
 
         scheduler.replayPendingDeadLetters();
+        scheduler.retryUnconfirmedReplays();
 
         for (String id : List.of("nack", "returned", "failed")) {
-            assertThat(record(id).getStatus()).isEqualTo("PENDING");
-            assertThat(secondsUntilRetry(id)).isBetween(117, 120);
+            assertThat(record(id).getStatus()).isEqualTo("REPLAYING");
+            assertThat(record(id).getRetryCount()).isZero();
+            assertThat(record(id).getPublishAttemptCount()).isOne();
+            assertThat(secondsUntilRetry(id)).isBetween(57, 60);
         }
         assertThat(record("ok").getStatus()).isEqualTo("REPLAYING");
+        assertThat(record("ok").getNextRetryTime()).isNull();
+        assertThat(record("ok").getPublishAttemptCount()).isZero();
+        verify(rabbit, times(4)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+    }
+
+    @Test
+    void concurrentWorkersOnlyRepublishOnceAfterConfirmIsLost() throws Exception {
+        pending("lost-confirm", "UNKNOWN", 80);
+        doAnswer(call -> {
+            CorrelationData data = call.getArgument(3);
+            data.getFuture().completeExceptionally(new TimeoutException("confirm lost"));
+            return null;
+        }).doAnswer(call -> {
+            CorrelationData data = call.getArgument(3);
+            data.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        scheduler.replayPendingDeadLetters();
+        assertThat(secondsUntilRetry("lost-confirm")).isBetween(57, 60);
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+
+        var workers = Executors.newFixedThreadPool(2);
+        var barrier = new CyclicBarrier(2);
+        try {
+            java.util.concurrent.Callable<Void> retry = () -> {
+                DeadLetterRecord due = mapper.selectDueUnconfirmedReplays(1).get(0);
+                barrier.await(5, TimeUnit.SECONDS);
+                service.replay(due);
+                return null;
+            };
+            var first = workers.submit(retry);
+            var second = workers.submit(retry);
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
+
+        verify(rabbit, times(2)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        assertThat(record("lost-confirm").getNextRetryTime()).isNull();
+        assertThat(record("lost-confirm").getRetryCount()).isZero();
+        assertThat(record("lost-confirm").getPublishAttemptCount()).isZero();
+    }
+
+    @Test
+    void lostConfirmSkipsAlreadyConsumedMessagesEvenBeforeCleanup() {
+        pending("consumed", "UNKNOWN", 80);
+        pending("other-queue", "UNKNOWN", 80);
+        pending("pending", "UNKNOWN", 80);
+        jdbc.update("""
+                UPDATE mq_dead_letter SET status='REPLAYING', next_retry_time=CURRENT_TIMESTAMP, publish_attempt_count=1
+                WHERE message_id != 'pending'
+                """);
+        jdbc.update("INSERT INTO mq_inbox VALUES (1,'consumed'), (2,'other-queue')");
+
+        scheduler.retryUnconfirmedReplays();
+        scheduler.clearConsumedReplays();
+
+        var captor = org.mockito.ArgumentCaptor.forClass(Message.class);
+        verify(rabbit).send(eq(""), eq(QUEUE), captor.capture(), any(CorrelationData.class));
+        assertThat(captor.getValue().getMessageProperties().getMessageId()).isEqualTo("other-queue");
+        assertThat(record("consumed").getStatus()).isEqualTo("REPLAYED");
+        assertThat(record("consumed").getNextRetryTime()).isNull();
+        assertThat(record("consumed").getPublishAttemptCount()).isZero();
+        assertThat(record("pending").getStatus()).isEqualTo("PENDING");
     }
 
     @Test
@@ -163,7 +243,7 @@ class RecoverySchedulerTest {
             pending(id, "UNKNOWN", 80);
         }
         jdbc.update("UPDATE mq_dead_letter SET status='REPLAYING' WHERE message_id!='pending'");
-        jdbc.update("INSERT INTO mq_inbox VALUES (1,'blocked'), (1,'ok'), (2,'wrong-queue'), (1,'pending')");
+        jdbc.update("INSERT INTO mq_inbox VALUES (1,'blocked'), (1,'ok'), (2,'wrong-queue')");
         jdbc.execute("""
                 CREATE TABLE hold_failure (source_queue VARCHAR(128), message_id VARCHAR(64),
                     FOREIGN KEY(source_queue, message_id) REFERENCES mq_message_failure(source_queue, message_id))
@@ -184,6 +264,49 @@ class RecoverySchedulerTest {
     }
 
     @Test
+    void cleanupClosesPendingAndReviewRecordsOnceTheMessageIsConsumed() {
+        pending("duplicate", "UNKNOWN", 80);
+        pending("review-unconsumed", "UNKNOWN", 80);
+        jdbc.update("UPDATE mq_dead_letter SET retry_count = 2 WHERE message_id = 'duplicate'");
+        jdbc.update("UPDATE mq_dead_letter SET status = 'REVIEW', retry_count = 3 WHERE message_id = 'review-unconsumed'");
+        doAnswer(call -> {
+            CorrelationData data = call.getArgument(3);
+            data.getFuture().completeExceptionally(new TimeoutException("confirm lost"));
+            return null;
+        }).doAnswer(call -> {
+            CorrelationData data = call.getArgument(3);
+            data.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        // 第 3 轮首发确认丢失，到期补发后原队列里留有两份副本。
+        scheduler.replayPendingDeadLetters();
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        scheduler.retryUnconfirmedReplays();
+        verify(rabbit, times(2)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        // 首发副本第 3 次消费失败回到 DLQ 并转为 REVIEW，补发副本随后才消费成功。
+        DeadLetterRecord redelivered = new DeadLetterRecord();
+        redelivered.setSourceQueue(QUEUE);
+        redelivered.setMessageId("duplicate");
+        redelivered.setPayload(BODY);
+        redelivered.setRetryCount(3);
+        service.saveIfAbsent(redelivered);
+        assertThat(record("duplicate").getStatus()).isEqualTo("REVIEW");
+        pending("consumed-before-replay", "UNKNOWN", 80);
+        jdbc.update("INSERT INTO mq_inbox VALUES (1,'duplicate'), (1,'consumed-before-replay')");
+
+        scheduler.clearConsumedReplays();
+
+        assertThat(record("duplicate").getStatus()).isEqualTo("REPLAYED");
+        assertThat(record("duplicate").getRetryCount()).isEqualTo(3);
+        assertThat(record("consumed-before-replay").getStatus()).isEqualTo("REPLAYED");
+        assertThat(record("review-unconsumed").getStatus()).isEqualTo("REVIEW");
+        assertThat(jdbc.queryForList("SELECT message_id FROM mq_message_failure", String.class))
+                .containsExactly("review-unconsumed");
+    }
+
+    @Test
     void exponentialDelaysStopAtTheConfiguredCaps() {
         assertThat(List.of(0, 1, 2, 3, 4, 100)).extracting(ReplayPolicy.FAST::delaySeconds)
                 .containsExactly(10, 20, 40, 60, 60, 60);
@@ -192,26 +315,127 @@ class RecoverySchedulerTest {
     }
 
     @Test
-    void exhaustedReplayIsMarkedForReviewOnPublishFailure() {
-        pending("exhausted", "UNKNOWN", 80);
-        jdbc.update("UPDATE mq_dead_letter SET retry_count = 2 WHERE message_id = 'exhausted'");
-        doAnswer(call -> {
-            throw new IllegalStateException("broker unavailable");
-        }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+    void publishBackoffAlertsAfterEightSendsAndKeepsRetryingAtTheCap() {
+        pending("unconfirmed", "DATABASE_TIMEOUT", 15);
+        doThrow(new IllegalStateException("broker unavailable"))
+                .when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
 
         scheduler.replayPendingDeadLetters();
+        assertThat(secondsUntilRetry("unconfirmed")).isBetween(57, 60);
+        assertThat(record("unconfirmed").getPublishAttemptCount()).isOne();
+
+        int publishCount = 1;
+        for (int delay : List.of(120, 240, 480, 600, 600, 600, 600)) {
+            jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+            scheduler.retryUnconfirmedReplays();
+            publishCount++;
+            assertThat(record("unconfirmed").getPublishAttemptCount()).isEqualTo(publishCount);
+            assertThat(secondsUntilRetry("unconfirmed")).isBetween(delay - 3, delay);
+        }
+
+        // 第 8 次仍未确认：状态和轮次不变，进入告警聚合，到期后按 600 秒间隔继续补发。
+        DeadLetterRecord exhausted = record("unconfirmed");
+        assertThat(exhausted.getStatus()).isEqualTo("REPLAYING");
+        assertThat(exhausted.getRetryCount()).isZero();
+        assertThat(exhausted.getPublishAttemptCount()).isEqualTo(8);
+        assertThat(mapper.selectPublishFailureAlerts(PublishRetryPolicy.ALERT_PUBLISH_ATTEMPTS)).hasSize(1);
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        assertThat(mapper.selectDueUnconfirmedReplays(1)).extracting(DeadLetterRecord::getMessageId)
+                .containsExactly("unconfirmed");
+        scheduler.retryUnconfirmedReplays();
+        assertThat(record("unconfirmed").getPublishAttemptCount()).isEqualTo(9);
+        assertThat(secondsUntilRetry("unconfirmed")).isBetween(597, 600);
+        verify(rabbit, times(9)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        // Broker 恢复后下一次补发成功，发布次数和补发时间清零，不再出现在告警聚合里。
+        doAnswer(call -> {
+            CorrelationData data = call.getArgument(3);
+            data.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        scheduler.retryUnconfirmedReplays();
+        verify(rabbit, times(10)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        assertThat(record("unconfirmed").getPublishAttemptCount()).isZero();
+        assertThat(record("unconfirmed").getNextRetryTime()).isNull();
+        assertThat(mapper.selectPublishFailureAlerts(PublishRetryPolicy.ALERT_PUBLISH_ATTEMPTS)).isEmpty();
+
+        // 此前未确认的副本仍可能因消费失败回到 DLQ，下一轮开始时发布次数重新计数。
+        DeadLetterRecord redelivered = new DeadLetterRecord();
+        redelivered.setSourceQueue(QUEUE);
+        redelivered.setMessageId("unconfirmed");
+        redelivered.setPayload(BODY);
+        redelivered.setRetryCount(1);
+        service.saveIfAbsent(redelivered);
+        DeadLetterRecord nextRound = record("unconfirmed");
+        assertThat(nextRound.getStatus()).isEqualTo("PENDING");
+        assertThat(nextRound.getRetryCount()).isOne();
+        assertThat(nextRound.getPublishAttemptCount()).isZero();
+        assertThat(secondsUntilRetry("unconfirmed")).isBetween(17, 20);
+
+        // 下一轮重新计数：首次发布计入 1，退避从 60 秒重新开始。
+        doThrow(new IllegalStateException("broker unavailable"))
+                .when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        scheduler.replayPendingDeadLetters();
+        assertThat(record("unconfirmed").getPublishAttemptCount()).isOne();
+        assertThat(secondsUntilRetry("unconfirmed")).isBetween(57, 60);
+        verify(rabbit, times(11)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+    }
+
+    @Test
+    void unconfirmedThirdAttemptCanBeRepublishedWithoutConsumingAnotherAttempt() {
+        pending("exhausted", "UNKNOWN", 80);
+        jdbc.update("UPDATE mq_dead_letter SET retry_count = 2 WHERE message_id = 'exhausted'");
+        doThrow(new IllegalStateException("broker unavailable"))
+                .doThrow(new IllegalStateException("still unavailable"))
+                .doAnswer(call -> {
+                    CorrelationData data = call.getArgument(3);
+                    data.getFuture().complete(new CorrelationData.Confirm(true, null));
+                    return null;
+                }).when(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        scheduler.replayPendingDeadLetters();
+        assertThat(record("exhausted").getStatus()).isEqualTo("REPLAYING");
+        assertThat(secondsUntilRetry("exhausted")).isBetween(57, 60);
+
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        DeadLetterRecord stale = mapper.selectDueUnconfirmedReplays(1).get(0);
+        scheduler.retryUnconfirmedReplays();
+        service.replay(stale);
+        assertThat(secondsUntilRetry("exhausted")).isBetween(117, 120);
+        assertThat(record("exhausted").getPublishAttemptCount()).isEqualTo(2);
+        verify(rabbit, times(2)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+
+        jdbc.update("UPDATE mq_dead_letter SET next_retry_time = CURRENT_TIMESTAMP");
+        service.replay(stale);
+        verify(rabbit, times(2)).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        scheduler.retryUnconfirmedReplays();
+        scheduler.retryUnconfirmedReplays();
+        service.replay(stale);
 
         DeadLetterRecord record = record("exhausted");
-        assertThat(record.getStatus()).isEqualTo("REVIEW");
-        assertThat(record.getRetryCount()).isEqualTo(3);
+        assertThat(record.getStatus()).isEqualTo("REPLAYING");
+        assertThat(record.getRetryCount()).isEqualTo(2);
+        assertThat(record.getPublishAttemptCount()).isZero();
         assertThat(record.getNextRetryTime()).isNull();
-        verify(rabbit).send(eq(""), eq(QUEUE), any(Message.class), any(CorrelationData.class));
+        var captor = org.mockito.ArgumentCaptor.forClass(Message.class);
+        verify(rabbit, times(3)).send(eq(""), eq(QUEUE), captor.capture(), any(CorrelationData.class));
+        for (Message message : captor.getAllValues()) {
+            assertThat(message.getMessageProperties().getMessageId()).isEqualTo("exhausted");
+            assertThat(message.getMessageProperties().getHeaders()).containsEntry("replay-attempt", 3);
+            assertThat(message.getBody()).isEqualTo(BODY);
+        }
     }
 
     @Test
     void exhaustedReplayIsMarkedForReviewWhenReturnedToDeadLetterQueue() {
         pending("exhausted", "UNKNOWN", 80);
-        jdbc.update("UPDATE mq_dead_letter SET status = 'REPLAYING', retry_count = 3 WHERE message_id = 'exhausted'");
+        jdbc.update("""
+                UPDATE mq_dead_letter SET status = 'REPLAYING', retry_count = 2, publish_attempt_count = 8,
+                    next_retry_time = CURRENT_TIMESTAMP
+                WHERE message_id = 'exhausted'
+                """);
         DeadLetterRecord redelivered = new DeadLetterRecord();
         redelivered.setMessageId("exhausted");
         redelivered.setSourceQueue(QUEUE);
@@ -219,11 +443,45 @@ class RecoverySchedulerTest {
         redelivered.setRetryCount(3);
 
         service.saveIfAbsent(redelivered);
+        scheduler.retryUnconfirmedReplays();
+        verifyNoInteractions(rabbit);
 
         DeadLetterRecord record = record("exhausted");
         assertThat(record.getStatus()).isEqualTo("REVIEW");
         assertThat(record.getRetryCount()).isEqualTo(3);
+        assertThat(record.getPublishAttemptCount()).isZero();
         assertThat(record.getNextRetryTime()).isNull();
+    }
+
+    @Test
+    void publishFailuresAreAggregatedPerQueueInAlertLogs() {
+        for (String id : List.of("eight", "nine", "below-threshold", "consumed", "review", "other-queue")) {
+            pending(id, "UNKNOWN", 80);
+        }
+        jdbc.update("""
+                UPDATE mq_dead_letter SET status = 'REPLAYING',
+                    next_retry_time = TIMESTAMPADD(SECOND, 600, CURRENT_TIMESTAMP)
+                """);
+        jdbc.update("UPDATE mq_dead_letter SET publish_attempt_count = 8 WHERE message_id IN ('eight', 'consumed', 'review', 'other-queue')");
+        jdbc.update("UPDATE mq_dead_letter SET publish_attempt_count = 9 WHERE message_id = 'nine'");
+        jdbc.update("UPDATE mq_dead_letter SET publish_attempt_count = 12, next_retry_time = NULL WHERE message_id = 'confirmed'");
+        jdbc.update("UPDATE mq_dead_letter SET status = 'REVIEW' WHERE message_id = 'review'");
+        // consumed 的副本已消费成功但尚未清理，不告警；other-queue 只在别的队列有 Inbox，仍然告警。
+        jdbc.update("INSERT INTO mq_inbox VALUES (1,'consumed'), (1,'other-queue')");
+        jdbc.update("UPDATE mq_dead_letter SET source_queue = 'other' WHERE message_id = 'other-queue'");
+        Logger logger = (Logger) LoggerFactory.getLogger(RecoveryScheduler.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+
+        scheduler.alertPublishFailures();
+
+        List<String> messages = logs.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+        assertThat(messages).hasSize(2);
+        assertThat(messages.get(0)).contains("queue=order.created.queue", "failureCount=2", "maxAttempts=9");
+        assertThat(messages.get(1)).contains("queue=other", "failureCount=1", "maxAttempts=8");
+        assertThat(logs.list).extracting(ILoggingEvent::getLevel).containsOnly(Level.ERROR);
+        logger.detachAppender(logs);
     }
 
     private void pending(String id, String reason, int age) {

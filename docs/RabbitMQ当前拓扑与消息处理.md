@@ -1,6 +1,6 @@
 # RabbitMQ 当前拓扑与消息处理
 
-2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，2026-12-16 更新为 `order.paid` 支付成功通知链路，2026-12-17 补充死信重放最多 3 次与 `REVIEW` 状态流向；方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
+2026-12-10 根据仓库配置与源码整理。2026-12-14 补充死信收集进度，2026-12-16 更新为 `order.paid` 支付成功通知链路，2026-12-17 补充死信重放最多 3 次与 `REVIEW` 状态流向，2026-12-19 补充发布计数与补发不设上限、按队列聚合的告警任务，以及清理任务覆盖 `PENDING` 与 `REVIEW`；方案取舍见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
 
 > **必要性说明（2026-12-16）**：本次把支付成功后的商家 SSE 提醒改走 MQ 并不必要，主要是为了使用 MQ 而额外接入（为用而用）。原有“支付事务提交后异步执行 SSE 通知”的执行方式已经足够完成原有的推送消息，无需 MQ。引入 Outbox、队列、消费者和 Inbox 后链路更长、组件更多，而且 SSE 仍然不是可靠送达保证。
 
@@ -20,6 +20,12 @@ flowchart LR
     S --> E[MerchantSseService.notifyNewOrder<br/>尽力而为 SSE 刷新提醒]
     Q -->|达到投递上限或拒绝且不重入| DX[dead.exchange<br/>direct]
     DX -->|order.dead| DQ[order.dead.queue]
+    DQ --> L[DeadLetterListener]
+    L --> DLR[(mq_dead_letter)]
+    DLR --> RS[RecoveryScheduler]
+    RS -->|默认交换机按队列名直投<br/>等待发布确认| Q
+    I -.->|清理任务匹配 Inbox| DLR
+    RS -->|本轮发布满 8 次仍未确认| AL[每 5 分钟按队列聚合<br/>输出 ERROR 告警]
 ```
 
 | 角色 | 名称 | 类型与绑定 | 用途 |
@@ -29,10 +35,20 @@ flowchart LR
 | 历史遗留队列 | `order.created.queue` | 持久化 Quorum Queue，通过 `order.created` 绑定到业务交换机 | 早期 createOrder 过渡设计保留；当前无生产者写入、无消费者 |
 | 死信交换机 | `dead.exchange` | 持久化 Direct Exchange，非自动删除 | 接收业务队列转出的死信 |
 | 死信队列 | `order.dead.queue` | 持久化队列，通过 `order.dead` 绑定到死信交换机 | 保留超过投递上限或被拒绝且不重入的消息 |
+| 重放投递 | 默认交换机（空名称） | 不经业务交换机，按来源队列名作为 routing key 直投原队列 | `RecoveryScheduler` 把死信原文发回来源队列并等待发布确认，避免原交换机把消息再分发给其他队列 |
 
 两个业务队列都配置了 `x-delayed-retry-type=failed`、重试延迟下限 10 秒、上限 60 秒和 `x-delivery-limit=3`。达到投递上限后，消息按死信交换机和 routing key 转入 `order.dead.queue`。
 
-`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`（初始 `PENDING`、`retry_count=0`），方法正常返回后 ACK。`RecoveryScheduler` 按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)重放到原队列，仅认领 `PENDING` 且 `retry_count < 3` 的到期记录；重放成功并匹配到该队列的 Inbox 记录后改为 `REPLAYED` 并清理失败信息。发布失败或重放后消费再次失败时，第 1、2 次失败写回 `PENDING` 按策略退避，第 3 次失败改为 `REVIEW` 并清空 `next_retry_time`，保留等待人工审核，不再自动重放。`mq_dead_letter.status` 当前取值为 `PENDING/REPLAYING/REPLAYED/REVIEW`，已去掉 `DISCARDED`。
+`DeadLetterListener` 监听 `order.dead.queue`。`DeadLetterCollector` 提取消息 ID、原始消息体、来源队列、交换机、路由键和消息头。监听器调用 `saveIfAbsent` 将记录保存至 `mq_dead_letter`（初始 `PENDING`、`retry_count=0`），方法正常返回后 ACK。此后由 `RecoveryScheduler` 的四个定时任务接管，按[失败分类白名单和退避时间](RabbitMQ失败消息分类与恢复架构决策.md)决定是否重放：
+
+| 任务 | 每轮结束后的间隔 | 做什么 |
+| --- | --- | --- |
+| `replayPendingDeadLetters` | 10 秒 | 为 `retry_count < 3` 的到期 `PENDING` 记录开启新一轮，认领后改为 `REPLAYING` |
+| `retryUnconfirmedReplays` | 10 秒 | 补发已到期且未匹配 Inbox 的 `REPLAYING` 记录，沿用原轮次 |
+| `clearConsumedReplays` | 60 秒 | 把匹配到 Inbox 的 `PENDING`、`REPLAYING`、`REVIEW` 记录改为 `REPLAYED`，并删除对应失败记录 |
+| `alertPublishFailures` | 5 分钟 | 按来源队列聚合本轮已发布 8 次及以上、仍在补发且未匹配 Inbox 的记录，每个队列输出一条 ERROR 日志 |
+
+同一轮内的发布次数不设上限：每次认领递增 `publish_attempt_count`，并按 60、120、240、480 秒、之后固定 600 秒的退避写入 `next_retry_time`，首次发布计入次数。第 8 次仍未确认时记录进入告警聚合并继续补发；发布确认成功且未被退回时清空时间并将发布次数归零。只有重放的消息再次进入死信队列才增加 `retry_count`：前两轮回到 `PENDING` 按策略退避，第三轮转为 `REVIEW` 等待人工审核。四个任务与 `OutboxDispatcher` 共用 `mqTaskScheduler` 线程池。完整状态流转见 [RabbitMQ 失败消息分类与恢复架构决策](RabbitMQ失败消息分类与恢复架构决策.md)。
 
 ## 生产与消费
 
@@ -67,6 +83,8 @@ flowchart LR
 
 `mq_message_failure` 按来源队列名和业务消息 ID 保存最近一次消费异常。[FailureRecorder](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/FailureRecorder.java) 使用独立事务保存异常类型、[失败分类](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/failure/MessageFailureClassifier.java)、异常摘要和时间。记录失败会写日志，原消息仍按既定策略拒绝。Inbox 重复投递按成功处理，不写失败记录。原队列重试成功后仍可能保留上次异常，恢复任务只处理已入死信表的记录。
 
+`mq_dead_letter` 以 `(source_queue, message_id)` 唯一保存死信原文、路由信息、Broker 元数据和重放进度。`status` 取值为 `PENDING/REPLAYING/REPLAYED/REVIEW`；`retry_count` 是已经失败的重放轮次，取值 0 到 3，小于 3 时才会开启新一轮；`next_retry_time` 是下一次重放或补发的时间；`publish_attempt_count` 是当前轮次已发起的发布次数，发布确认成功后清零。字段细节见[数据库结构](数据库结构.md)。
+
 ## 连接与源码入口
 
 RabbitMQ 连接通过 `RABBITMQ_HOST`、`RABBITMQ_PORT`、`RABBITMQ_USERNAME`、`RABBITMQ_PASSWORD` 配置。`RABBITMQ_VIRTUAL_HOST` 未设置时使用 `/`。发布确认、mandatory returns、手动 ACK 和 prefetch 也集中在应用配置中。[application.yaml](../src/main/resources/application.yaml)
@@ -76,3 +94,4 @@ RabbitMQ 连接通过 `RABBITMQ_HOST`、`RABBITMQ_PORT`、`RABBITMQ_USERNAME`、
 - 消息类型见 [OrderPaidMessage.java](../src/main/java/org/example/takeout/Order/messaging/message/OrderPaidMessage.java)、[OrderMessage.java](../src/main/java/org/example/takeout/Order/messaging/message/OrderMessage.java)（历史遗留）
 - Outbox 发布和调度见 [MessageProducer.java](../src/main/java/org/example/takeout/infrastructure/messaging/productor/MessageProducer.java)、[OutboxDispatcher.java](../src/main/java/org/example/takeout/infrastructure/messaging/outbox/OutboxDispatcher.java)
 - 消费、去重与清理见 [OrderPaidConsumer.java](../src/main/java/org/example/takeout/Order/messaging/consumer/OrderPaidConsumer.java)、[OrderMessageService.java](../src/main/java/org/example/takeout/Order/messaging/consumer/OrderMessageService.java)、[MessageConsumerHandler.java](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/MessageConsumerHandler.java)、[InboxConsumeService.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxConsumeService.java)、[InboxCleanupScheduler.java](../src/main/java/org/example/takeout/infrastructure/messaging/inbox/InboxCleanupScheduler.java)
+- 死信收集与重放见 [DeadLetterListener.java](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterListener.java)、[DeadLetterRecordService.java](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/DeadLetterRecordService.java)、[RecoveryScheduler.java](../src/main/java/org/example/takeout/infrastructure/messaging/consumer/Scheduler/RecoveryScheduler.java)、[ReplayPolicy.java](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/ReplayPolicy.java)、[PublishRetryPolicy.java](../src/main/java/org/example/takeout/infrastructure/messaging/deadletter/PublishRetryPolicy.java)

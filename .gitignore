@@ -28,6 +28,5 @@ Thumbs.db
 
 # Keep relocated local documents out of Git as well
 /docs/REDIS_LEARNING_LOG.md
-/docs/Redis与可靠副作用学习记录.md
 /docs/Java后端实习面试题库.md
 /docs/项目面试准备报告.md

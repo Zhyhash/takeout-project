@@ -1,8 +1,8 @@
 # 商品详情缓存
 
-为商家详情查询减少数据库读取，并在商品变化后通过持久化任务补做缓存失效。
+商品详情缓存减少重复查库，商品变化后通过持久化任务补做缓存失效。关于提交后删除成功仍保留任务的原因及并发改价示例，见 [Redis 商品详情缓存设计与删除决策](../Redis商品详情缓存设计与删除决策.md)。
 
-适用入口是商家接口 `GET /category/products/{id}`。顾客店铺浏览、购物车、结算和库存写入直接访问 MySQL，不经过本文详情缓存。
+商家接口 `GET /category/products/{id}` 和用户浏览历史的记录、查询都调用 `ProductService.getProductDetail`。顾客店铺浏览、购物车、结算和库存写入直接访问 MySQL，不经过本文详情缓存。
 
 ## 主流程：一次正常读取如何结束
 
@@ -12,16 +12,16 @@
 flowchart TD
     A["请求商品详情"] --> B["读取缓存"]
     B --> C{"缓存结果"}
-    C -->|"详情命中"| D["检查结果与归属"]
+    C -->|"详情命中"| D["返回商品详情"]
     C -->|"空值命中"| E["返回不存在"]
     C -->|"未命中"| F["进入重建流程"]
-    F --> D
-    D --> G{"允许访问？"}
-    G -->|"是"| H["返回商品详情"]
-    G -->|"否"| I["返回业务错误"]
+    F -->|"查到商品"| D
+    F -->|"商品不存在"| E
 ```
 
-重建正常返回（含 `null`）后检查结果与归属；重建抛出的异常不沿成功路径继续。空白缓存视为未命中；坏 JSON、反序列化结果为空或缺少 `inStock` 时，先删坏值，再按未命中处理。空值标记表示商品不存在，直接抛业务异常。详情不要求在售，但结果必须非空且属于当前商家。
+空白缓存视为未命中。坏 JSON、反序列化结果为空或缺少 `inStock` 时，先删坏值，再按未命中处理。命中空值标记或重建返回 `null` 时，详情服务抛出“商品不存在”业务异常。
+
+商家详情接口要求商家角色。共享的 `getProductDetail` 按商品 ID 读取，不检查商品是否在售或是否属于当前商家。商家编辑接口 `GET /category/products/{id}/edit` 走 `getMerchantProductDetail`，直接按商品 ID 和当前商家 ID 查库。
 
 源码：`ProductService.getProductDetail`、`ProductDetailCacheService.readProductDetailCache`，完整链接见末尾定位表。
 
@@ -77,11 +77,11 @@ flowchart TD
 
 | 来源 | 当前处理 |
 | --- | --- |
-| `GET`、清坏值的 `DEL`、`tryLock` 抛 `RedisCacheUnavailableException` | `ProductService` 捕获后直读 MySQL，再检查非空和商家归属；不回填缓存 |
+| `GET`、清坏值的 `DEL`、`tryLock` 抛 `RedisCacheUnavailableException` | `ProductService` 捕获后直读 MySQL，检查结果非空，不回填缓存 |
 | 重建后的 `SET`，包括写空值标记失败 | 缓存服务捕获同一异常并记日志，继续使用刚加载的结果；不发起第二次数据库查询 |
 | 解锁调用抛异常 | 封装层记日志并返回 `false`，调用方忽略结果，不替换原结果或异常；仍存在但未释放的锁依赖租约到期 |
 | 令牌不匹配或锁已过期 | 解锁正常返回 `false`，不记录异常日志；调用方同样忽略结果，不会删除其他请求的锁 |
-| 空值命中、锁等待超时、中断、归属不符等业务异常 | 直接向外传播，不触发 MySQL 降级 |
+| 空值命中、锁等待超时、中断等业务异常 | 直接向外传播，不触发 MySQL 降级 |
 | MySQL 查询失败、DTO 序列化失败 | 直接向外传播；不会被当成 Redis 故障兜底 |
 
 源码：`ProductService.getProductDetail` 的捕获范围，以及 `writeProductDetailCache/writeNullProductDetailCache`、`RedisCacheClient` 的异常封装。
@@ -152,6 +152,7 @@ sequenceDiagram
 | 源码 | 关键方法 / 用途 |
 | --- | --- |
 | [MerchantProductController](../../src/main/java/org/example/takeout/Product/Controller/MerchantProductController.java)、[AuthPathMatcher](../../src/main/java/org/example/takeout/Common/Auth/AuthPathMatcher.java) | `getDetail`；商家角色限制 |
+| [BrowseHistoryService](../../src/main/java/org/example/takeout/User/Service/BrowseHistoryService.java) | `recordView`、`getHistory` 复用详情查询 |
 | [ProductService](../../src/main/java/org/example/takeout/Product/Service/ProductService.java) | `getProductDetail`、`loadProductDetailFromMysqlOnly`；读取与降级、各商品写入口 |
 | [ProductDetailCacheService](../../src/main/java/org/example/takeout/Product/Service/ProductDetailCacheService.java) | `readProductDetailCache`、`resolveProductDetailCacheMiss`、`getProductDetailCacheDTO`、`writeProductDetailCache`、`evictProductDetailCache` |
 | [RedisCacheClient](../../src/main/java/org/example/takeout/Common/Redis/RedisCacheClient.java) | `get/set/delete/tryLock/unlock`；Redis 封装和令牌校验 |

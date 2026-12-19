@@ -42,6 +42,8 @@ public class DeadLetterRecord {
     private String status;
 
     private Integer retryCount;
+    /** 当前重放轮次已发起的发布次数，收到发布确认后清零。 */
+    private int publishAttemptCount;
     private LocalDateTime nextRetryTime;
 
     /** 收集时间 */

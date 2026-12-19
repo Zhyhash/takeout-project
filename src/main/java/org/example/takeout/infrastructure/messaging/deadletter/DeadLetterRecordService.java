@@ -59,13 +59,16 @@ public class DeadLetterRecordService {
             }
 
 
-            // 为了处理重放后再次消费失败的情况，额外设计的状态转换。
+
             // 只有本轮重放重新进入 DLQ 才能安排下一次，重复投递的旧死信不能重置进度。
+            //attempt是本次重试次数，retryCount是已经重试的次数
             Integer attempt = record.getRetryCount();
-            if (attempt == null || !attempt.equals(existing.getRetryCount()) ||
+            if (attempt == null || !attempt.equals(existing.getRetryCount()+1) ||
                     !"REPLAYING".equals(existing.getStatus())) {
                 return;
             }
+            //转为REVIEW不再重试 或者 转为PENDING继续
+            //为了处理重放后再次消费失败的情况，额外设计的状态转换。
             rescheduleOrMarkReview(existing.getId(), attempt, currentAttempt ->
                     ReplayPolicy.nextDelaySeconds(
                             messageFailureMapper.selectFailureReason(
@@ -85,22 +88,25 @@ public class DeadLetterRecordService {
 
     // 单条认领和发布确认在同一事务内，确认前进程中断会回滚认领。重复投递由 Inbox 去重。
     @Transactional(rollbackFor = Exception.class)
-    public void replay(DeadLetterRecord record, ReplayPolicy policy) {
-        if (deadLetterRecordMapper.claimReplay(record.getId(), record.getRetryCount()) == 0) {
+    public void replay(DeadLetterRecord record) {
+        int delaySeconds = PublishRetryPolicy.delaySeconds(record.getPublishAttemptCount());
+        if (deadLetterRecordMapper.claimReplay(record, delaySeconds) == 0) {
             return;
         }
 
+        // 未确认的发布沿用本轮次数，只有消费失败再次进入死信队列才递增 retry_count。
         int attempt = record.getRetryCount() + 1;
         try {
             publishToSourceQueue(record, attempt);
-            return;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.warn("等待重放确认被中断，queue={}, messageId={}", record.getSourceQueue(), record.getMessageId(), e);
+            return;
         } catch (ExecutionException | TimeoutException | RuntimeException e) {
             log.warn("死信重放发布失败，queue={}, messageId={}", record.getSourceQueue(), record.getMessageId(), e);
+            return;
         }
-        rescheduleOrMarkReview(record.getId(), attempt, policy::delaySeconds);
+        deadLetterRecordMapper.clearReplayRetryTime(record.getId(), record.getRetryCount());
     }
 
     //重新投递消息
